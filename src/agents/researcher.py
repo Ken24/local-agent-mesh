@@ -11,8 +11,8 @@ from langgraph.runtime import Runtime
 from pydantic import BaseModel
 
 from src.llm_client import structured_completion
-from src.prompts import build_system_prompt, recent_context
-from src.state import AgentState
+from src.prompts import build_system_prompt, prior_findings_block, recent_context
+from src.state import AgentCallRecord, AgentState
 from src.tools.serper import SerperSearchResult
 
 _QUERY_PLAN_SYSTEM_PROMPT = """You generate an optimized web search query for a research assistant.
@@ -32,10 +32,14 @@ class ResearchSynthesis(BaseModel):
     answer: str
 
 
+def _effective_instruction(state: AgentState) -> str:
+    return state.manager_instruction or state.query
+
+
 def _build_query_plan_messages(state: AgentState) -> list[dict[str, str]]:
     system = build_system_prompt(_QUERY_PLAN_SYSTEM_PROMPT, includes_external_content=False)
     context = recent_context(state)
-    user_content = f"{context}\n\nQuery: {state.query}" if context else state.query
+    user_content = f"{context}\n\nQuery: {_effective_instruction(state)}" if context else _effective_instruction(state)
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user_content},
@@ -47,10 +51,13 @@ def _build_synthesis_messages(
 ) -> list[dict[str, str]]:
     system = build_system_prompt(_SYNTHESIS_SYSTEM_PROMPT, includes_external_content=True)
     context = recent_context(state)
+    findings = prior_findings_block(state)
     results_block = "\n\n".join(
         f"[{i + 1}] {r.title} ({r.link})\n{r.snippet}" for i, r in enumerate(results)
     )
-    user_content = f"Query: {state.query}\n\nSearch results:\n{results_block}"
+    user_content = f"Query: {_effective_instruction(state)}\n\nSearch results:\n{results_block}"
+    if findings:
+        user_content = f"{findings}\n\n{user_content}"
     if context:
         user_content = f"{context}\n\n{user_content}"
     return [
@@ -62,6 +69,7 @@ def _build_synthesis_messages(
 def researcher_node(state: AgentState, runtime: Runtime[Any]) -> dict[str, Any]:
     ctx = runtime.context
     model = ctx.settings.secrets.lm_studio_model
+    instruction = _effective_instruction(state)
 
     plan = structured_completion(
         ctx.lm_studio_client,
@@ -76,9 +84,16 @@ def researcher_node(state: AgentState, runtime: Runtime[Any]) -> dict[str, Any]:
         messages=_build_synthesis_messages(state, results),
         response_model=ResearchSynthesis,
     )
+    citations = [r.snippet for r in results]
 
     return {
         "agent_name": "researcher",
         "agent_output": synthesis.answer,
-        "citations": [r.snippet for r in results],
+        "citations": state.citations + citations,
+        "agent_calls": state.agent_calls
+        + [
+            AgentCallRecord(
+                agent="research", instruction=instruction, output=synthesis.answer, citations=citations
+            )
+        ],
     }

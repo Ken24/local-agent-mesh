@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 _DELIMITERS: dict[str, tuple[str, str]] = {
     "search_result": ("<search_result>", "</search_result>"),
     "map_result": ("<map_result>", "</map_result>"),
+    "agent_result": ("<agent_result>", "</agent_result>"),
 }
 
 PROMPT_INJECTION_SYSTEM_NOTE = (
@@ -25,7 +26,9 @@ PROMPT_INJECTION_SYSTEM_NOTE = (
 
 
 def wrap_external_content(
-    text: str, *, source: Literal["search_result", "map_result"] = "search_result"
+    text: str,
+    *,
+    source: Literal["search_result", "map_result", "agent_result"] = "search_result",
 ) -> str:
     """外部コンテンツを明示的なデリミタで囲む。
 
@@ -43,6 +46,25 @@ def build_system_prompt(role_instructions: str, *, includes_external_content: bo
     if not includes_external_content:
         return role_instructions
     return f"{role_instructions}\n\n{PROMPT_INJECTION_SYSTEM_NOTE}"
+
+
+def prior_findings_block(state: AgentState) -> str:
+    """Managerループでこのターン内にすでに呼んだ専門エージェントの結果を、
+    後続のエージェント(例: researcherの調査結果を踏まえるnutritionist)に見せるための
+    整形済みブロックを作る(dev_plan.md 2.8節)。呼び出し履歴がなければ空文字を返す。"""
+    if not state.agent_calls:
+        return ""
+
+    blocks = []
+    for call in state.agent_calls:
+        content = f"[{call.agent}] instruction: {call.instruction}\nresult: {call.output}"
+        blocks.append(wrap_external_content(content, source="agent_result"))
+    return "Findings so far from other agents this turn:\n" + "\n\n".join(blocks)
+
+
+def citations_block(state: AgentState) -> str:
+    """QA/Manager finalizeが共通して参照する、このターンで蓄積された引用の整形ブロック。"""
+    return "\n".join(state.citations) if state.citations else "(no citations)"
 
 
 def recent_context(state: AgentState, *, max_turns: int = 3, max_chars_per_turn: int = 500) -> str:

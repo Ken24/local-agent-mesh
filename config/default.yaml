@@ -5,6 +5,9 @@ claude:
   qa_model: claude-haiku-4-5
   fallback_model: claude-sonnet-5
 
+manager:
+  max_loops: 3
+
 cost_guard:
   warn_threshold_usd: 8.0
   hard_limit_usd: 10.0

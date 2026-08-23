@@ -43,6 +43,19 @@ class ConversationTurn(BaseModel):
     timestamp: datetime
 
 
+class AgentCallRecord(BaseModel):
+    """Managerループ内で1つの専門エージェントを呼んだ記録(dev_plan.md 2.8節)。
+
+    このターン内でのみ意味を持つ一時データ。agent_calls/citationsと同様、
+    operator.addリデューサは付けない(次ターン開始時に空へ上書きリセットする必要があるため)。
+    """
+
+    agent: Route
+    instruction: str
+    output: str
+    citations: list[str] = Field(default_factory=list)
+
+
 class AgentState(BaseModel):
     query: str
     thread_id: str
@@ -50,15 +63,24 @@ class AgentState(BaseModel):
     # 複数ターンにまたがって蓄積される唯一のフィールド。
     conversation_history: Annotated[list[ConversationTurn], operator.add] = Field(default_factory=list)
 
-    # 以下はターンごとの一時フィールド。Routerノードが毎ターンの実行冒頭で明示的にリセットする。
+    # 以下はターンごとの一時フィールド。Managerノードが「新しいターンの開始」時
+    # (loop_count == 0を代理指標とする。manager.py参照)に明示的にリセットする。
     # checkpointerが前ターンの状態を保持したまま次のinvoke()にマージするため、
     # リセットを怠ると前ターンのqa_evaluation/degraded等が新しいターンに漏れる。
     route: Route | None = None
     route_reasoning: str | None = None
     agent_name: str | None = None
     agent_output: str | None = None
+    # 上書きではなく、このターン内でエージェントを呼ぶたびに累積する(manager.py/dev_plan.md 2.8節)。
     citations: list[str] = Field(default_factory=list)
     qa_evaluation: QAEvaluation | None = None
+
+    # Manager主導のループ制御用の一時フィールド(dev_plan.md 2.8節)。
+    manager_action: Literal["call_agent", "finalize"] | None = None
+    manager_instruction: str | None = None
+    loop_count: int = 0
+    agent_calls: list[AgentCallRecord] = Field(default_factory=list)
+    manager_finalized: bool = False
 
     # このクエリ1回分のコストのみ。CostGuardのハード上限判定はSQLite側の期間累計を見るため、
     # このフィールドは判定には使わない(query_history記録用)。

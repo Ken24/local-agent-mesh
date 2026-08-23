@@ -13,7 +13,7 @@ from typing import Any
 from langgraph.runtime import Runtime
 
 from src.llm_client import structured_completion
-from src.prompts import build_system_prompt, recent_context
+from src.prompts import build_system_prompt, citations_block, recent_context
 from src.state import AgentState, QAEvaluation
 from src.telemetry import traced_call
 
@@ -51,17 +51,13 @@ def _compute_cost_usd(model: str, input_tokens: int, output_tokens: int) -> floa
     return (input_tokens * rates["input"] + output_tokens * rates["output"]) / 1_000_000
 
 
-def _citations_block(state: AgentState) -> str:
-    return "\n".join(state.citations) if state.citations else "(no citations)"
-
-
 def _build_qa_messages(state: AgentState) -> list[dict[str, str]]:
     system = build_system_prompt(_QA_SYSTEM_PROMPT, includes_external_content=True)
     context = recent_context(state)
     user_content = (
         f"Query: {state.query}\n\n"
         f"Candidate answer:\n{state.agent_output}\n\n"
-        f"Citations/context:\n{_citations_block(state)}"
+        f"Citations/context:\n{citations_block(state)}"
     )
     if context:
         user_content = f"{context}\n\n{user_content}"
@@ -95,7 +91,7 @@ def fallback_node(state: AgentState, runtime: Runtime[Any]) -> dict[str, Any]:
         f"Query: {state.query}\n\n"
         f"Original answer:\n{state.agent_output}\n\n"
         f"QA concerns:\n{concerns}\n\n"
-        f"Citations/context:\n{_citations_block(state)}"
+        f"Citations/context:\n{citations_block(state)}"
     )
 
     with traced_call(f"claude_fallback.{model}", as_type="generation", model=model) as obs:

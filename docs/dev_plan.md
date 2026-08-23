@@ -63,6 +63,18 @@
 * **理由**: 個人ユースでLangfuseを都度自前で立ち上げる運用コストを避けつつ、「計測の抜け漏れを防ぐ」というグローバル運用ルール（設定は起動時バリデーション、実行時まで持ち越さない）を優先した
 * ⚠️ **APIバージョンの補足**: 本ドキュメント3.6節で当初参照していたAPIスニペット（`langfuse_context.span()`等）はv2系。実際にインストールされているのは`langfuse==4.14.4`（OTelベースのv4）で、`get_client().start_as_current_observation(...)` + `.update(...)`が実際のAPI。`src/telemetry.py`はv4準拠で実装済み
 
+### 2.8 Router→Manager化：単一エージェント前提からマルチエージェント協調ループへ
+* **背景**: 当初のRouterは「クエリを4カテゴリに単一分類し、1エージェントだけ呼ぶ」設計だった。しかし実運用を想定すると、Analystが外部データ不足に気づいてもResearcherに依頼する手段がない、Researcherの調査結果を踏まえてNutritionistがレシピを考える、といった専門エージェント間の連携ができないという制約が明らかになった
+* **検討した選択肢**: (a) ループ継続の可否をQAに判定させる方式 (b) Manager自身が自己判断する方式（ただしコード側でmax_loops到達時に強制finalizeするガードを併用） (c) 最終QA不合格時にさらにManagerへ差し戻し続ける方式
+* **不採用**: (a) QA主導方式 — QAは「今の回答が合格か」の判定に特化させたいノードであり、次にどのエージェントを呼ぶべきかという計画能力とは関心事が異なるため混在させなかった。(c) 際限ない差し戻し — Manager finalizeで拾えないQA不合格（＝ローカルLLMの再生成では解決しない性質の問題）が無限ループする恐れがあるため不採用
+* **採用**: (b) Manager主導のループ（コード側の`max_loops`ハードキャップ併用）。ルーティングは以下の4段構成に拡張した:
+  1. **Managerループ**: Managerが最大`config/default.yaml`の`manager.max_loops`（デフォルト3）回まで専門エージェントを呼び、毎回「追加調査が必要か/十分か」を自己判断する。1周目は必ずいずれかのエージェントを呼ぶ（分類自体は旧Routerと同じ役割）。`max_loops`到達時はLLMの判断を待たずコード側で`finalize`へ強制する（`nutritionist.py`の`_flag_ng_keywords`と同種の、プロンプト任せにしない防御的ガード）
+  2. **QA確認**（1回目）: 蓄積された回答をQAが評価
+  3. **Manager finalize**: QA不合格の場合のみ、QAの懸念点を踏まえてManagerがローカルLLMで最終回答を1回だけ再生成する（新規エージェント呼び出しはしない）
+  4. **QA最終ジャッジ**（2回目）: 合格ならそのまま確定。ここでも不合格なら、既存のCostGuard→Claude Fallback/Degraded（2.3節のハードブロック方式）へそのまま接続する（変更なし）
+* **状態設計上の注意点**: `agent_calls`/`citations`は「このターン内で累積し、次ターン開始時に空へリセットする」フィールドのため、LangGraphの`operator.add`リデューサは使わず、各ノードが`state.xxx + [新規分]`を明示的に返す方式にした（`operator.add`だと空リストでのリセットが効かず、前ターンの値が残ってしまうため）。また、Managerはターン内で複数回呼ばれるノードになったため、旧Routerの「毎回無条件リセット」はできず、`loop_count == 0`を「新しいターンの開始」の代理指標として使っている
+* ⚠️ **既知の限界**: Manager finalizeは1回・新規エージェント呼び出しなしの設計であるため、QAの懸念が「エージェントの再調査でしか解消できない」性質だった場合は結局Claude Fallbackに落ちる。ローカルLLM呼び出し自体は`$0`のためコスト増の主因はSerper呼び出し回数増とレイテンシであり、Claude Fallback発動率はむしろ下がる可能性があるが、実運用での発動率の変化は継続観察が必要（未実施）
+
 ---
 
 ## 3. 技術スタック & ドメイン固有の前提条件
@@ -89,20 +101,24 @@
 
 ```mermaid
 graph TD
-    START([User Query]) --> Router[Router Agent<br/>LM Studio]
+    START([User Query]) --> Manager[Manager Agent<br/>LM Studio<br/>max 3 loops]
 
-    Router -->|route == 'research'| Researcher[Researcher Agent<br/>LM Studio + Serper API]
-    Router -->|route == 'analyst'| Analyst[Analyst Agent<br/>LM Studio Pure Inference]
-    Router -->|route == 'nutrition'| Nutritionist[Nutritionist Agent<br/>LM Studio + Guardrails]
-    Router -->|route == 'map'| MapAgent[Map Agent<br/>LM Studio + Serper Places]
+    Manager -->|call_agent: research| Researcher[Researcher Agent<br/>LM Studio + Serper API]
+    Manager -->|call_agent: analyst| Analyst[Analyst Agent<br/>LM Studio Pure Inference]
+    Manager -->|call_agent: nutrition| Nutritionist[Nutritionist Agent<br/>LM Studio + Guardrails]
+    Manager -->|call_agent: map| MapAgent[Map Agent<br/>LM Studio + Serper Places]
 
-    Researcher --> QA[QA & Evaluator Agent<br/>LM Studio Judge]
-    Analyst --> QA
-    Nutritionist --> QA
-    MapAgent --> QA
+    Researcher --> Manager
+    Analyst --> Manager
+    Nutritionist --> Manager
+    MapAgent --> Manager
+
+    Manager -->|finalize| QA[QA & Evaluator Agent<br/>LM Studio Judge]
 
     QA -->|checks passed| END([Final Response])
-    QA -->|checks failed| CostGuard{CostGuard:<br/>予算内か?}
+    QA -->|checks failed, 1st time| ManagerFinalize[Manager Finalize<br/>LM Studio, QAフィードバック反映]
+    ManagerFinalize --> QA
+    QA -->|checks failed, 2nd time<br/>manager finalize済み| CostGuard{CostGuard:<br/>予算内か?}
 
     CostGuard -->|Yes| Fallback[Claude Fallback Node<br/>claude-sonnet-5]
     CostGuard -->|No: ハードブロック| Degraded[ローカルLLM回答をそのまま返却<br/>品質未保証フラグ付与]
@@ -113,9 +129,9 @@ graph TD
 
 ### 3.2 各サブエージェント仕様
 
-#### 1. Router Agent（分類・計画）
+#### 1. Manager Agent（分類・計画・マルチエージェント協調ループ）
 * **Engine**: LM Studio (Gemma 4 26B A4B)
-* **役割**: 入力クエリを分析し、実行すべきサブエージェント（単一または複数パイプライン）を決定。Pydanticによる構造化スキーマで次のNodeへ渡す。
+* **役割**: 入力クエリを分析し、呼び出す専門エージェントと具体的な指示をPydanticによる構造化スキーマで決定。最大`manager.max_loops`（デフォルト3）回まで、蓄積された他エージェントの結果を踏まえて追加のエージェント呼び出しを自己判断する（2.8節）。QA不合格時のフィードバック反映（Manager finalize、1回限り）も担う。
 
 #### 2. Researcher Agent（Web調査）
 * **Engine**: LM Studio + Serper API
@@ -150,7 +166,7 @@ class QAEvaluation(BaseModel):
 ```
 
 * **Engine**: LM Studio 評価 ＋ Anthropic API (`claude-sonnet-5`, Fallback時)
-* **ルーティング基準**: `hallucination_flag == True` または上記チェックのいずれかが `False` の場合、CostGuardを経由してFallbackへルーティング（3.4節）。
+* **ルーティング基準**: `hallucination_flag == True` または上記チェックのいずれかが `False` の場合、1回目はManager finalize（QAフィードバックを踏まえたローカル再生成）へ、Manager finalize済みでなお不合格ならCostGuardを経由してFallbackへルーティング（2.8節/3.4節）。
 
 ### 3.3 コスト管理 & 予算ガード（CostGuard）
 
@@ -218,7 +234,7 @@ Serper等の外部コンテンツをエージェントに取り込む際の軽�
 - [x] `state.py`: `AgentState`（Pydantic BaseModel）、`QAEvaluation`、`ConversationTurn`（真のフォローアップ対応、2.4節）
 - [x] `telemetry.py`: Langfuse初期化・認証チェック（`init_telemetry`）、`traced_call`、`CostGuard`（イベント単位SUM方式）
 - [x] `persistence.py`: `get_connection`/`ensure_schema`/`get_checkpointer`（接続を分離）、`QueryHistoryStore`
-- [x] `graph.py`: StateGraph配線（router→専門エージェント→qa→finalize、または cost_guard_check→fallback/degraded→finalize→END）。`compiled.get_graph().draw_mermaid()`で3.1節の図と一致することを確認済み
+- [x] `graph.py`: StateGraph配線（manager⇄専門エージェントのループ→qa→finalize、または qa→manager_finalize→qa→cost_guard_check→fallback/degraded→finalize→END）。`compiled.get_graph().draw_mermaid()`で3.1節の図(2.8節でManagerループ構成に更新済み)と一致することを確認済み
 - [x] `prompts.py`: プロンプトインジェクション対策（`wrap_external_content`）、`recent_context`（コンテキスト長最適化）
 - [x] ruff lint通過、`pytest --collect-only`で正常収集確認
 - [x] `.env`の`LANGFUSE_HOST`キー名修正（ユーザー対応）。`init_telemetry()`による実際のLangfuse認証チェック（外部クラウドへの疎通）を確認済み
@@ -226,7 +242,10 @@ Serper等の外部コンテンツをエージェントに取り込む際の軽�
 - [x] `tools/serper.py`: Serper API（Web検索）クライアント。実際のAPIキーで疎通確認済み（キャッシュヒット時に課金・HTTPなしで返ることも確認済み）
 - [x] `llm_client.py`: LM Studio用の共有ヘルパー（`response_format`+JSON Schemaで構造化出力、`structured_completion`）
 - [x] `context.py`: `AppContext`を`graph.py`から分離（agents/*.pyとの循環import回避）。`lm_studio_client`/`serper_client`/`anthropic_client`を保持
-- [x] `agents/router.py`: ルーティング判定 + 毎ターンの一時フィールドリセット。✅ 実LM Studio（`google/gemma-4-26b-a4b`）で`RouterDecision`構造化出力の疎通確認済み（2026-08-23）
+- [x] `agents/router.py`: ルーティング判定 + 毎ターンの一時フィールドリセット。✅ 実LM Studio（`google/gemma-4-26b-a4b`）で`RouterDecision`構造化出力の疎通確認済み（2026-08-23）。**2.8節の設計変更に伴い`agents/manager.py`へリネーム・拡張済み**（下記参照。旧`RouterDecision`はここまでの疎通確認の記録として残す）
+- [x] `agents/manager.py`（2.8節、2026-08-23）: 旧router.pyを拡張し、`manager_node`（Manager主導のマルチエージェント協調ループ、`max_loops`到達時のコード側強制finalizeガード込み）と`manager_finalize_node`（QA不合格時のフィードバック反映、1回限り）を実装。✅ モックLM Studioクライアントで以下4シナリオをオフライン確認済み: (1) researcher→nutritionistの2周ループでcitations/agent_callsが正しく累積、(2) QA不合格→manager_finalize→QA再判定で合格、(3) QA不合格→manager_finalize→QA再判定でも不合格→CostGuard→Fallback/Degraded、(4) `max_loops`到達時にLLMの「もっと調べたい」という判断を無視してコード側で強制finalize。
+  - ✅ **実LM Studio疎通確認済み（2026-08-23、Serperのみモック・Claudeは未呼び出し）**: 2クエリで確認。(a)「10ヶ月の子にはちみつレシピ」→ Managerが`nutrition`単独呼び出しを判断（`loop_count=1`）、nutritionistのNGキーワードガードレールが実際に発火（⚠️警告文を確認）、QAが1回で合格しfinalize。(b)「いちごの旬を調べてから離乳食レシピ」→ Managerが`research`単独呼び出しを判断、QAが**1回目は不合格→`manager_finalize_node`が実際に呼ばれてローカルLLMで回答を再生成→2回目のQAで合格**、という2.8節のQAフィードバックループ全体が実LLM上で自然発生し、意図通り動作することを確認（HTTPリクエスト数7回で計算上の想定と一致）
+  - ⚠️ **既知の挙動**: 2回とも、Managerは単一エージェントへの委任（例: nutritionistに「調べた上で提案して」と一括指示）を選び、researcher→nutritionistのような**異なる専門エージェント間の実際のリレー**は実LLMではまだ観測できていない（researcher→nutritionistの連携自体はモックテストでは確認済み。ローカルモデルが「複合タスクを1エージェントに丸投げする」方を好む傾向があるため、今後別クエリでの追加観察が必要）
 - [x] `agents/qa.py`: 構造化チェック評価（`qa_node`）、Claude Fallback（`fallback_node`）、Degraded（`degraded_node`）。✅ `qa_node`は実LM Studioで`QAEvaluation`疎通確認済み（意図的に危険な回答＋矛盾する引用を与え、`hallucination_flag=True`等を正しく検出することを確認）。`fallback_node`はクレジット追加後、実Claude（`claude-sonnet-5`）で応答生成・CostGuardへのコスト記録（`$0.004826`）まで確認済み（2026-08-23）
 - [x] `tools/maps.py`: Serper Places クライアント（serper.pyと同一パターン）。⚠️実API疎通は未検証（Serper検索クォータ消費を避けるため。ロジックはresearcher/map_agentの通しテストで間接確認）
 - [x] `agents/researcher.py`: 検索クエリ最適化 → Serper検索 → 回答合成（2段のLM Studio構造化出力）。✅ 実LM Studioで`SearchQueryPlan`/`ResearchSynthesis`とも疎通確認済み（Serper呼び出し自体はコスト回避のためダミー検索結果で代替）（2026-08-23）
@@ -243,6 +262,7 @@ Serper等の外部コンテンツをエージェントに取り込む際の軽�
 - ✅ **LM Studio疎通確認済み（2026-08-23）**: `.env`の`LM_STUDIO_BASE_URL`は`http://172.26.160.1:12345/v1`（ポートを12345に変更）、`LM_STUDIO_MODEL`は`google/gemma-4-26b-a4b`（LM Studioが実際に返すモデルIDと一致させるため`gemma-4-26b-a4b`から修正）。6エージェント全てで`response_format`+JSON Schemaによる構造化出力の疎通を確認。**切り分けメモ**: 当初`172.26.160.1:1234`宛にタイムアウトしていたが、Windows側から`localhost`では応答するのに`172.26.160.1`（WSL用仮想アダプタのIP）では応答しない状態だったため、ファイアウォールではなく**LM Studio側のサーバーが`127.0.0.1`のみにバインドされ、ローカルネットワークに公開されていなかったこと**が原因と特定。LM Studioの「ローカルネットワークへの公開」設定を有効化して解消（6節に詳細追記）
 - ✅ **Anthropicクレジット残高問題は解消済み（2026-08-23）**: `claude-haiku-4-5`で疎通確認、`fallback_node`（`claude-sonnet-5`）でも実際に応答生成・コスト記録（CostGuard累計`$0.004826`）まで確認済み
 - ⚠️ **`tools/maps.py`は実API未検証**: Serper検索APIクォータを消費しないよう、serper.pyでの疎通確認で設計の妥当性を代表確認するに留めた
+- ⚠️ **Manager主導ループ（2.8節）: 単一エージェント委任経路とQAフィードバックループは実LM Studioで確認済みだが、異なる専門エージェント間の実際のリレー（researcher→nutritionist等）は未観測**（4.2節参照。コード上は正しく配線されておりモックでは確認済みなので、機能欠陥ではなくローカルモデルの計画傾向の問題。より複合的なクエリでの追加観察が必要）
 
 ### 4.4 現在のディレクトリツリー
 
@@ -265,7 +285,7 @@ local-agent-mesh/
 │   ├── __init__.py            # ✅
 │   ├── main.py                 # ✅(スタブのみ) CLIエントリーポイント。Phase 4で実装
 │   ├── config.py               # ✅ .env + config/*.yaml統合、起動時バリデーション
-│   ├── state.py                 # ✅ AgentState / QAEvaluation / ConversationTurn
+│   ├── state.py                 # ✅ AgentState / QAEvaluation / ConversationTurn / AgentCallRecord(2.8節)
 │   ├── graph.py                  # ✅ StateGraph配線（ノード本体はPhase 2でスタブ解消）
 │   ├── telemetry.py               # ✅ Langfuse計測・CostGuard
 │   ├── persistence.py             # ✅ checkpointer・query_history・search_cacheテーブル
@@ -274,7 +294,7 @@ local-agent-mesh/
 │   ├── context.py                    # ✅ AppContext（各種クライアントの共有コンテナ）
 │   ├── agents/
 │   │   ├── __init__.py         # ✅
-│   │   ├── router.py            # ✅ ルーティング判定（LM Studio、実LLM疎通確認済み）
+│   │   ├── manager.py            # ✅ 分類+マルチエージェント協調ループ+manager_finalize（2.8節、実LM Studio疎通確認済み）
 │   │   ├── researcher.py        # ✅ Web調査（LM Studio+Serper、LM Studio側は実LLM疎通確認済み）
 │   │   ├── analyst.py           # ✅ 純粋推論（LM Studio、実LLM疎通確認済み）
 │   │   ├── nutritionist.py      # ✅ レシピ生成+NGキーワードガードレール（実LLM疎通確認済み）
@@ -342,7 +362,8 @@ local-agent-mesh/
 
 ## 7. 次のセッションで最初にやること
 
-1. `main.py`（CLI実体）を実装する。`AppContext`の構築（LM Studio/Serper/Maps/Anthropicクライアントの初期化）、`get_checkpointer`/`get_connection`/`ensure_schema`の呼び出し、`thread_id`発行、`history`/`show`サブコマンドを含む
-2. `tests/test_agents.py`: 今回オフラインで書いた手動検証スクリプトをpytestのテストとして正式化する（モックLM Studioクライアントのフィクスチャ化）
-3. `main.py`実装後、グラフ全体（router→専門エージェント→qa→(finalize|fallback/degraded)→END）をエンドツーエンドで一度通し、Langfuseダッシュボード上でトレースが一気通貫で記録されるか確認する
+1. `main.py`（CLI実体）を実装する。`AppContext`の構築（LM Studio/Serper/Maps/Anthropicクライアントの初期化）、`get_checkpointer`/`get_connection`/`ensure_schema`の呼び出し、`thread_id`発行、`history`/`show`サブコマンドを含む。`QueryHistoryStore.record`の`agents`引数には`state.agent_calls`から抽出したエージェント名リストを渡す（1エージェント固定ではなくなったため）
+2. `tests/test_agents.py`: 今回オフラインで書いた手動検証スクリプトをpytestのテストとして正式化する（モックLM Studioクライアントのフィクスチャ化。Manager単体ループの4シナリオ含む）
+3. `main.py`実装後、グラフ全体（manager⇄専門エージェントのループ→qa→(finalize|manager_finalize→qa→…|cost_guard_check→fallback/degraded)→END）をエンドツーエンドで一度通し、Langfuseダッシュボード上でトレースが一気通貫で記録されるか確認する
 4. `tools/maps.py`（Serper Places）は実API未検証のまま。Serperクォータに余裕があるタイミングで疎通確認を行う
+5. Manager主導ループが実際に**異なる専門エージェント間でリレーする**ケース（4.2節の既知の挙動参照）をより誘発しやすいクエリで観察する。必要であれば`_LOOP_SYSTEM_PROMPT`（`agents/manager.py`）の文言調整も検討する

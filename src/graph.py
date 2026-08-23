@@ -1,8 +1,11 @@
-"""StateGraphの配線(dev_plan.md 3.1のmermaid図に対応)。
+"""StateGraphの配線(dev_plan.md 3.1/2.8節のmermaid図に対応)。
 
-router → {researcher|analyst|nutritionist|map_agent} → qa
-  → (合格) finalize
-  → (不合格) cost_guard_check → {fallback|degraded} → finalize → END
+manager ⇄ {researcher|analyst|nutritionist|map_agent}  (Managerが自己判断でmax_loopsまで
+    専門エージェントを呼び、finalizeと判断したらqaへ)
+  → qa
+    → (合格) finalize
+    → (不合格、manager未finalize) manager_finalize → qa (QAへ差し戻し。2回目のQA判定)
+    → (不合格、manager finalize済み) cost_guard_check → {fallback|degraded} → finalize → END
 
 各ノード本体はagents/*.pyで実装済み。ここではグラフの形(ノード名・エッジ構成)と、
 状態遷移だけで完結するcost_guard_check/finalizeの実装を確定させる。
@@ -20,23 +23,24 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
 
 from src.agents.analyst import analyst_node
+from src.agents.manager import manager_finalize_node, manager_node
 from src.agents.map_agent import map_node
 from src.agents.nutritionist import nutritionist_node
 from src.agents.qa import degraded_node, fallback_node, qa_node
 from src.agents.researcher import researcher_node
-from src.agents.router import router_node
 from src.context import AppContext
 from src.state import AgentState, ConversationTurn
 from src.telemetry import traced_call
 
 logger = logging.getLogger(__name__)
 
-NODE_ROUTER = "router"
+NODE_MANAGER = "manager"
 NODE_RESEARCHER = "researcher"
 NODE_ANALYST = "analyst"
 NODE_NUTRITIONIST = "nutritionist"
 NODE_MAP = "map_agent"
 NODE_QA = "qa"
+NODE_MANAGER_FINALIZE = "manager_finalize"
 NODE_COST_GUARD = "cost_guard_check"
 NODE_FALLBACK = "fallback"
 NODE_DEGRADED = "degraded"
@@ -101,10 +105,14 @@ def finalize_node(state: AgentState, runtime: Runtime[AppContext]) -> dict[str, 
 # --- 条件分岐 ---
 
 
-def route_after_router(state: AgentState, runtime: Runtime[AppContext]) -> str:
-    if state.route is None or state.route not in _ROUTE_TO_NODE:
-        raise GraphRoutingError(f"Router produced unrecognized route={state.route!r}")
-    return _ROUTE_TO_NODE[state.route]
+def route_after_manager(state: AgentState, runtime: Runtime[AppContext]) -> str:
+    if state.manager_action == "finalize":
+        return NODE_QA
+    if state.manager_action == "call_agent":
+        if state.route is None or state.route not in _ROUTE_TO_NODE:
+            raise GraphRoutingError(f"Manager produced unrecognized route={state.route!r}")
+        return _ROUTE_TO_NODE[state.route]
+    raise GraphRoutingError(f"Manager produced unrecognized manager_action={state.manager_action!r}")
 
 
 def route_after_qa(state: AgentState, runtime: Runtime[AppContext]) -> str:
@@ -115,7 +123,11 @@ def route_after_qa(state: AgentState, runtime: Runtime[AppContext]) -> str:
     qa_failed = qa.hallucination_flag or not (
         qa.factual_grounding and qa.constraint_satisfied and qa.citation_check
     )
-    return NODE_COST_GUARD if qa_failed else NODE_FINALIZE
+    if not qa_failed:
+        return NODE_FINALIZE
+    if not state.manager_finalized:
+        return NODE_MANAGER_FINALIZE
+    return NODE_COST_GUARD
 
 
 def route_after_cost_guard(state: AgentState, runtime: Runtime[AppContext]) -> str:
@@ -128,28 +140,33 @@ def route_after_cost_guard(state: AgentState, runtime: Runtime[AppContext]) -> s
 def build_graph(checkpointer: SqliteSaver) -> CompiledStateGraph:
     g: StateGraph = StateGraph(AgentState, context_schema=AppContext)
 
-    g.add_node(NODE_ROUTER, router_node)
+    g.add_node(NODE_MANAGER, manager_node)
     g.add_node(NODE_RESEARCHER, researcher_node)
     g.add_node(NODE_ANALYST, analyst_node)
     g.add_node(NODE_NUTRITIONIST, nutritionist_node)
     g.add_node(NODE_MAP, map_node)
     g.add_node(NODE_QA, qa_node)
+    g.add_node(NODE_MANAGER_FINALIZE, manager_finalize_node)
     g.add_node(NODE_COST_GUARD, cost_guard_check_node)
     g.add_node(NODE_FALLBACK, fallback_node)
     g.add_node(NODE_DEGRADED, degraded_node)
     g.add_node(NODE_FINALIZE, finalize_node)
 
-    g.set_entry_point(NODE_ROUTER)
+    g.set_entry_point(NODE_MANAGER)
     g.add_conditional_edges(
-        NODE_ROUTER,
-        route_after_router,
-        [NODE_RESEARCHER, NODE_ANALYST, NODE_NUTRITIONIST, NODE_MAP],
+        NODE_MANAGER,
+        route_after_manager,
+        [NODE_RESEARCHER, NODE_ANALYST, NODE_NUTRITIONIST, NODE_MAP, NODE_QA],
     )
 
+    # 専門エージェントはQAへ直結せず、Managerへ戻す(自己判断でのループ継続/finalize判定のため)。
     for specialist in (NODE_RESEARCHER, NODE_ANALYST, NODE_NUTRITIONIST, NODE_MAP):
-        g.add_edge(specialist, NODE_QA)
+        g.add_edge(specialist, NODE_MANAGER)
 
-    g.add_conditional_edges(NODE_QA, route_after_qa, [NODE_FINALIZE, NODE_COST_GUARD])
+    g.add_conditional_edges(
+        NODE_QA, route_after_qa, [NODE_FINALIZE, NODE_MANAGER_FINALIZE, NODE_COST_GUARD]
+    )
+    g.add_edge(NODE_MANAGER_FINALIZE, NODE_QA)
     g.add_conditional_edges(
         NODE_COST_GUARD, route_after_cost_guard, [NODE_FALLBACK, NODE_DEGRADED]
     )

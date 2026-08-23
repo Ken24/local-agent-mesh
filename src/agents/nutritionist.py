@@ -12,8 +12,8 @@ from langgraph.runtime import Runtime
 from pydantic import BaseModel, model_validator
 
 from src.llm_client import structured_completion
-from src.prompts import build_system_prompt, recent_context
-from src.state import AgentState
+from src.prompts import build_system_prompt, prior_findings_block, recent_context
+from src.state import AgentCallRecord, AgentState
 
 _NUTRITIONIST_SYSTEM_PROMPT = """You are a family/child nutrition and recipe assistant. Follow \
 strict safety guardrails:
@@ -39,10 +39,19 @@ class NutritionistOutput(BaseModel):
         return self
 
 
+def _effective_instruction(state: AgentState) -> str:
+    return state.manager_instruction or state.query
+
+
 def _build_messages(state: AgentState) -> list[dict[str, str]]:
-    system = build_system_prompt(_NUTRITIONIST_SYSTEM_PROMPT, includes_external_content=False)
+    system = build_system_prompt(_NUTRITIONIST_SYSTEM_PROMPT, includes_external_content=True)
     context = recent_context(state)
-    user_content = f"{context}\n\nQuery: {state.query}" if context else state.query
+    findings = prior_findings_block(state)
+    user_content = f"Query: {_effective_instruction(state)}"
+    if findings:
+        user_content = f"{findings}\n\n{user_content}"
+    if context:
+        user_content = f"{context}\n\n{user_content}"
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user_content},
@@ -57,6 +66,7 @@ _ALLERGEN_WARNING_PREFIX = (
 
 def nutritionist_node(state: AgentState, runtime: Runtime[Any]) -> dict[str, Any]:
     ctx = runtime.context
+    instruction = _effective_instruction(state)
     result = structured_completion(
         ctx.lm_studio_client,
         model=ctx.settings.secrets.lm_studio_model,
@@ -69,4 +79,9 @@ def nutritionist_node(state: AgentState, runtime: Runtime[Any]) -> dict[str, Any
         # 見える形で反映する。ここで捨てると安全判定を実装した意味がなくなるため。
         answer = _ALLERGEN_WARNING_PREFIX + answer
 
-    return {"agent_name": "nutritionist", "agent_output": answer, "citations": []}
+    return {
+        "agent_name": "nutritionist",
+        "agent_output": answer,
+        "agent_calls": state.agent_calls
+        + [AgentCallRecord(agent="nutrition", instruction=instruction, output=answer)],
+    }

@@ -64,6 +64,12 @@ class CacheConfig(BaseModel):
     ttl_hours: int = Field(gt=0)
 
 
+class ManagerConfig(BaseModel):
+    """Manager主導のマルチエージェント協調ループの上限(dev_plan.md 2.8節)。"""
+
+    max_loops: int = Field(gt=0)
+
+
 class TunableConfig(BaseModel):
     """コード変更なしに調整したいパラメータ。config/default.yamlから読み込む。"""
 
@@ -72,6 +78,7 @@ class TunableConfig(BaseModel):
     claude: ClaudeModelsConfig
     cost_guard: CostGuardConfig
     cache: CacheConfig
+    manager: ManagerConfig
 
 
 class Settings(BaseModel):
@@ -122,7 +129,8 @@ def log_active_config(settings: Settings) -> None:
     logger.info(
         "active config: lm_studio_model=%s lm_studio_base_url=%s "
         "claude_qa_model=%s claude_fallback_model=%s "
-        "cost_guard(period=%s, warn=%.2f, hard=%.2f) cache_ttl_hours=%d sqlite_db_path=%s",
+        "cost_guard(period=%s, warn=%.2f, hard=%.2f) cache_ttl_hours=%d "
+        "manager_max_loops=%d sqlite_db_path=%s",
         settings.secrets.lm_studio_model,
         settings.secrets.lm_studio_base_url,
         settings.tunable.claude.qa_model,
@@ -131,5 +139,6 @@ def log_active_config(settings: Settings) -> None:
         settings.tunable.cost_guard.warn_threshold_usd,
         settings.tunable.cost_guard.hard_limit_usd,
         settings.tunable.cache.ttl_hours,
+        settings.tunable.manager.max_loops,
         settings.secrets.sqlite_db_path,
     )

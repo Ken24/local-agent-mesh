@@ -1,0 +1,160 @@
+"""StateGraphの配線(dev_plan.md 3.1のmermaid図に対応)。
+
+router → {researcher|analyst|nutritionist|map_agent} → qa
+  → (合格) finalize
+  → (不合格) cost_guard_check → {fallback|degraded} → finalize → END
+
+各ノード本体はagents/*.pyで実装済み。ここではグラフの形(ノード名・エッジ構成)と、
+状態遷移だけで完結するcost_guard_check/finalizeの実装を確定させる。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime
+from typing import Any
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.runtime import Runtime
+
+from src.agents.analyst import analyst_node
+from src.agents.map_agent import map_node
+from src.agents.nutritionist import nutritionist_node
+from src.agents.qa import degraded_node, fallback_node, qa_node
+from src.agents.researcher import researcher_node
+from src.agents.router import router_node
+from src.context import AppContext
+from src.state import AgentState, ConversationTurn
+from src.telemetry import traced_call
+
+logger = logging.getLogger(__name__)
+
+NODE_ROUTER = "router"
+NODE_RESEARCHER = "researcher"
+NODE_ANALYST = "analyst"
+NODE_NUTRITIONIST = "nutritionist"
+NODE_MAP = "map_agent"
+NODE_QA = "qa"
+NODE_COST_GUARD = "cost_guard_check"
+NODE_FALLBACK = "fallback"
+NODE_DEGRADED = "degraded"
+NODE_FINALIZE = "finalize"
+
+_ROUTE_TO_NODE = {
+    "research": NODE_RESEARCHER,
+    "analyst": NODE_ANALYST,
+    "nutrition": NODE_NUTRITIONIST,
+    "map": NODE_MAP,
+}
+
+_FINAL_ANSWER_SUMMARY_MAX_CHARS = 1000
+
+
+class GraphRoutingError(RuntimeError):
+    """ノードが不正な状態(想定外のroute等)を返した場合に送出する。"""
+
+
+# ノード本体は全てagents/*.pyで実装済み(router.py, researcher.py, analyst.py,
+# nutritionist.py, map_agent.py, qa.py)。ここから先は状態遷移のみで完結するノード。
+
+
+def cost_guard_check_node(state: AgentState, runtime: Runtime[AppContext]) -> dict[str, Any]:
+    """CostGuardの期間累計を確認し、ハード上限到達時はLangfuseスパンを記録する。
+
+    cost_so_far_usd(このクエリ単体のコスト)はここでは更新しない。
+    CostGuardの期間累計とは別物であるため(state.py参照)。
+    """
+    status = runtime.context.cost_guard.check()
+    if status.hard_blocked:
+        with traced_call(
+            "cost_guard.hard_block",
+            as_type="span",
+            metadata={"event": "cost_hard_limit_reached", "total_usd": status.total_usd},
+        ):
+            pass
+        logger.warning("CostGuard hard limit reached: total_usd=%.2f", status.total_usd)
+    elif status.warn_triggered:
+        logger.warning("CostGuard warn threshold reached: total_usd=%.2f", status.total_usd)
+
+    return {"cost_guard_blocked": status.hard_blocked}
+
+
+def finalize_node(state: AgentState, runtime: Runtime[AppContext]) -> dict[str, Any]:
+    """QA成功パス・Fallbackパス・Degradedパスの共通出口。
+    agent_outputをfinal_answerとして確定し、conversation_historyへ1ターン分を追記する。"""
+    final_answer = state.agent_output or ""
+    summary = final_answer
+    if len(summary) > _FINAL_ANSWER_SUMMARY_MAX_CHARS:
+        summary = summary[:_FINAL_ANSWER_SUMMARY_MAX_CHARS] + "…"
+
+    turn = ConversationTurn(
+        query=state.query,
+        final_answer_summary=summary,
+        route=state.route,
+        timestamp=datetime.now(UTC),
+    )
+    return {"final_answer": final_answer, "conversation_history": [turn]}
+
+
+# --- 条件分岐 ---
+
+
+def route_after_router(state: AgentState, runtime: Runtime[AppContext]) -> str:
+    if state.route is None or state.route not in _ROUTE_TO_NODE:
+        raise GraphRoutingError(f"Router produced unrecognized route={state.route!r}")
+    return _ROUTE_TO_NODE[state.route]
+
+
+def route_after_qa(state: AgentState, runtime: Runtime[AppContext]) -> str:
+    qa = state.qa_evaluation
+    if qa is None:
+        raise GraphRoutingError("QA node did not populate qa_evaluation")
+
+    qa_failed = qa.hallucination_flag or not (
+        qa.factual_grounding and qa.constraint_satisfied and qa.citation_check
+    )
+    return NODE_COST_GUARD if qa_failed else NODE_FINALIZE
+
+
+def route_after_cost_guard(state: AgentState, runtime: Runtime[AppContext]) -> str:
+    return NODE_DEGRADED if state.cost_guard_blocked else NODE_FALLBACK
+
+
+# --- グラフ構築 ---
+
+
+def build_graph(checkpointer: SqliteSaver) -> CompiledStateGraph:
+    g: StateGraph = StateGraph(AgentState, context_schema=AppContext)
+
+    g.add_node(NODE_ROUTER, router_node)
+    g.add_node(NODE_RESEARCHER, researcher_node)
+    g.add_node(NODE_ANALYST, analyst_node)
+    g.add_node(NODE_NUTRITIONIST, nutritionist_node)
+    g.add_node(NODE_MAP, map_node)
+    g.add_node(NODE_QA, qa_node)
+    g.add_node(NODE_COST_GUARD, cost_guard_check_node)
+    g.add_node(NODE_FALLBACK, fallback_node)
+    g.add_node(NODE_DEGRADED, degraded_node)
+    g.add_node(NODE_FINALIZE, finalize_node)
+
+    g.set_entry_point(NODE_ROUTER)
+    g.add_conditional_edges(
+        NODE_ROUTER,
+        route_after_router,
+        [NODE_RESEARCHER, NODE_ANALYST, NODE_NUTRITIONIST, NODE_MAP],
+    )
+
+    for specialist in (NODE_RESEARCHER, NODE_ANALYST, NODE_NUTRITIONIST, NODE_MAP):
+        g.add_edge(specialist, NODE_QA)
+
+    g.add_conditional_edges(NODE_QA, route_after_qa, [NODE_FINALIZE, NODE_COST_GUARD])
+    g.add_conditional_edges(
+        NODE_COST_GUARD, route_after_cost_guard, [NODE_FALLBACK, NODE_DEGRADED]
+    )
+    g.add_edge(NODE_FALLBACK, NODE_FINALIZE)
+    g.add_edge(NODE_DEGRADED, NODE_FINALIZE)
+    g.add_edge(NODE_FINALIZE, END)
+
+    return g.compile(checkpointer=checkpointer)

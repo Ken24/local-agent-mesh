@@ -44,6 +44,7 @@
 ### 2.4 状態永続化：実行履歴 vs 会話継続 vs 両方
 * **採用**: 両方実装する。LangGraphの `SqliteSaver` によるマルチターン会話継続と、`query_history` テーブルによる監査ログを分離して持つ
 * **理由**: 「グラフの内部状態（機械可読）」と「人間が参照する実行履歴（監査・振り返り用）」は関心事が異なり、どちらか一方では要件を満たさないと判断した
+* **会話継続の中身（実装時に確定）**: 単なるセッション復帰ではなく、**真のフォローアップ質問対応**とする。`AgentState`に`conversation_history`（`Annotated[list[ConversationTurn], operator.add]`）を追加し、Router/各エージェントが過去のターンを踏まえられるようにする。これに伴い、Routerノードは毎ターンの実行冒頭で`conversation_history`以外の一時フィールド（`route`, `qa_evaluation`, `degraded`等）を明示的にデフォルト値へリセットする契約とした（checkpointerが前ターンの状態をマージするため、リセットを怠ると値が漏れる）
 * ⚠️ **既知の限界**: 実装コストは増える。個人ユースで本当に両方必要かはPhase 3実装後に再評価する
 
 ### 2.5 LM Studio障害時のフォールバック機構：不要と判断
@@ -54,6 +55,13 @@
 ### 2.6 設定管理：`.env` と `config/*.yaml` の分離
 * **経緯**: セッション内の初期実装で `COST_WARN_THRESHOLD_USD` 等のパラメータを誤って `.env` に置いていたが、グローバル運用ルール（シークレット・環境固有値は`.env`、コード変更なしに調整したいパラメータは`config/*.yaml`に分離する）に反するため本レビューで修正
 * **採用**: `.env` にはAPIキー・エンドポイント等の環境固有値のみを残し、Claudeモデル名・CostGuard閾値・キャッシュTTL等は `config/default.yaml` に移動（詳細は3節）
+* **実装時の補足**: `settings.secrets` / `settings.tunable` の2名前空間に分けて`Settings`モデルを構成し、フラットにマージしない設計とした（`.env`由来か`config/*.yaml`由来かをコードレベルで判別できるようにし、同じ混入ミスの再発を防ぐため）
+
+### 2.7 Langfuse：必須(fail-fast) + 外部クラウド利用
+* **検討**: docker-composeによる自己ホストは初期案で「任意」としていたが、実装着手時に改めて確認
+* **採用**: Langfuseは**必須**とし、外部の管理型Langfuseクラウド（日本リージョン、`jp.cloud.langfuse.com`）を利用する。起動時に`auth_check()`で疎通確認し、失敗時は起動時エラーで停止する（自己ホストのdocker-compose構成は当面不要）
+* **理由**: 個人ユースでLangfuseを都度自前で立ち上げる運用コストを避けつつ、「計測の抜け漏れを防ぐ」というグローバル運用ルール（設定は起動時バリデーション、実行時まで持ち越さない）を優先した
+* ⚠️ **APIバージョンの補足**: 本ドキュメント3.6節で当初参照していたAPIスニペット（`langfuse_context.span()`等）はv2系。実際にインストールされているのは`langfuse==4.14.4`（OTelベースのv4）で、`get_client().start_as_current_observation(...)` + `.update(...)`が実際のAPI。`src/telemetry.py`はv4準拠で実装済み
 
 ---
 
@@ -204,55 +212,82 @@ Serper等の外部コンテンツをエージェントに取り込む際の軽�
 - [x] `README.md` の作成
 - [x] パッケージ骨格の作成（`src/`, `src/agents/`, `src/tools/`, `tests/`, `data/`）
 
-### 4.2 未実装
-- [ ] `config.py`: pydantic-settingsによる`.env`読み込み + `config/default.yaml`読み込みの統合ロジック
-- [ ] Langfuse 初期化ラッパー・カスタムSpanユーティリティ
-- [ ] `tools/serper.py`, `tools/maps.py`, `tools/cache.py`
-- [ ] `agents/router.py`, `researcher.py`, `analyst.py`, `nutritionist.py`, `qa.py`
-- [ ] `telemetry.py`（CostGuard）
-- [ ] `state.py`, `graph.py`, `persistence.py`
+### 4.2 完了（Phase 1残タスク + Phase 3の基盤部分）
+- [x] `pyproject.toml` に `langgraph-checkpoint-sqlite` / `pyyaml` を追加（直接依存として明記）
+- [x] `config.py`: pydantic-settingsによる`.env`読み込み + `config/default.yaml`読み込みの統合ロジック（`settings.secrets`/`settings.tunable`の2名前空間、起動時バリデーション、INFOログ出力）
+- [x] `state.py`: `AgentState`（Pydantic BaseModel）、`QAEvaluation`、`ConversationTurn`（真のフォローアップ対応、2.4節）
+- [x] `telemetry.py`: Langfuse初期化・認証チェック（`init_telemetry`）、`traced_call`、`CostGuard`（イベント単位SUM方式）
+- [x] `persistence.py`: `get_connection`/`ensure_schema`/`get_checkpointer`（接続を分離）、`QueryHistoryStore`
+- [x] `graph.py`: StateGraph配線（router→専門エージェント→qa→finalize、または cost_guard_check→fallback/degraded→finalize→END）。`compiled.get_graph().draw_mermaid()`で3.1節の図と一致することを確認済み
+- [x] `prompts.py`: プロンプトインジェクション対策（`wrap_external_content`）、`recent_context`（コンテキスト長最適化）
+- [x] ruff lint通過、`pytest --collect-only`で正常収集確認
+- [x] `.env`の`LANGFUSE_HOST`キー名修正（ユーザー対応）。`init_telemetry()`による実際のLangfuse認証チェック（外部クラウドへの疎通）を確認済み
+- [x] `tools/cache.py`: SQLiteベースの検索結果キャッシュ（`SearchCache`、provider+query+paramsのハッシュキー）
+- [x] `tools/serper.py`: Serper API（Web検索）クライアント。実際のAPIキーで疎通確認済み（キャッシュヒット時に課金・HTTPなしで返ることも確認済み）
+- [x] `llm_client.py`: LM Studio用の共有ヘルパー（`response_format`+JSON Schemaで構造化出力、`structured_completion`）
+- [x] `context.py`: `AppContext`を`graph.py`から分離（agents/*.pyとの循環import回避）。`lm_studio_client`/`serper_client`/`anthropic_client`を保持
+- [x] `agents/router.py`: ルーティング判定 + 毎ターンの一時フィールドリセット。✅ 実LM Studio（`google/gemma-4-26b-a4b`）で`RouterDecision`構造化出力の疎通確認済み（2026-08-23）
+- [x] `agents/qa.py`: 構造化チェック評価（`qa_node`）、Claude Fallback（`fallback_node`）、Degraded（`degraded_node`）。✅ `qa_node`は実LM Studioで`QAEvaluation`疎通確認済み（意図的に危険な回答＋矛盾する引用を与え、`hallucination_flag=True`等を正しく検出することを確認）。`fallback_node`はクレジット追加後、実Claude（`claude-sonnet-5`）で応答生成・CostGuardへのコスト記録（`$0.004826`）まで確認済み（2026-08-23）
+- [x] `tools/maps.py`: Serper Places クライアント（serper.pyと同一パターン）。⚠️実API疎通は未検証（Serper検索クォータ消費を避けるため。ロジックはresearcher/map_agentの通しテストで間接確認）
+- [x] `agents/researcher.py`: 検索クエリ最適化 → Serper検索 → 回答合成（2段のLM Studio構造化出力）。✅ 実LM Studioで`SearchQueryPlan`/`ResearchSynthesis`とも疎通確認済み（Serper呼び出し自体はコスト回避のためダミー検索結果で代替）（2026-08-23）
+- [x] `agents/analyst.py`: 外部API不要の純粋推論。✅ 実LM Studioで`AnalystOutput`疎通確認済み（2026-08-23）
+- [x] `agents/nutritionist.py`: レシピ生成 + NGキーワードの機械的ガードレール（`_flag_ng_keywords`）。検出時は回答冒頭に警告文を付与するよう修正済み（オフラインテストで「ガードレールが計算されるが戻り値に反映されない」欠陥を発見・修正）。✅ 実LM Studioで`NutritionistOutput`疎通確認済み（`contains_allergen_warning=True`を正しく検出）（2026-08-23）
+- [x] `agents/map_agent.py`: 場所検索クエリ最適化 → Serper Places → 回答合成。✅ 実LM Studioで`PlaceQueryPlan`/`MapSynthesis`とも疎通確認済み（Serper Places呼び出し自体はコスト回避のためダミー結果で代替）（2026-08-23）
+- [x] `context.py`: `lm_studio_client`/`serper_client`/`maps_client`/`anthropic_client`を`AppContext`に集約
+- [x] `graph.py`: 全10ノードを実装済み関数で配線（スタブ0件）。コンパイル確認済み
+- [x] 6エージェント全てをモックLM Studio/tools クライアントでオフラインロジック検証済み（メッセージ構築・構造化出力の消費・状態更新dictの形）に加え、router/qa/analyst/nutritionist/researcher/map_agentの構造化出力を実LM Studioで疎通確認済み（2026-08-23、詳細は4.3節）
+
+### 4.3 未実装
 - [ ] `main.py`（CLI実体。現状は`NotImplementedError`のスタブのみ）
 - [ ] `tests/test_agents.py`
-- [ ] `uv sync` の実行・仮想環境構築（ユーザー側アクション）
+- ✅ **LM Studio疎通確認済み（2026-08-23）**: `.env`の`LM_STUDIO_BASE_URL`は`http://172.26.160.1:12345/v1`（ポートを12345に変更）、`LM_STUDIO_MODEL`は`google/gemma-4-26b-a4b`（LM Studioが実際に返すモデルIDと一致させるため`gemma-4-26b-a4b`から修正）。6エージェント全てで`response_format`+JSON Schemaによる構造化出力の疎通を確認。**切り分けメモ**: 当初`172.26.160.1:1234`宛にタイムアウトしていたが、Windows側から`localhost`では応答するのに`172.26.160.1`（WSL用仮想アダプタのIP）では応答しない状態だったため、ファイアウォールではなく**LM Studio側のサーバーが`127.0.0.1`のみにバインドされ、ローカルネットワークに公開されていなかったこと**が原因と特定。LM Studioの「ローカルネットワークへの公開」設定を有効化して解消（6節に詳細追記）
+- ✅ **Anthropicクレジット残高問題は解消済み（2026-08-23）**: `claude-haiku-4-5`で疎通確認、`fallback_node`（`claude-sonnet-5`）でも実際に応答生成・コスト記録（CostGuard累計`$0.004826`）まで確認済み
+- ⚠️ **`tools/maps.py`は実API未検証**: Serper検索APIクォータを消費しないよう、serper.pyでの疎通確認で設計の妥当性を代表確認するに留めた
 
-### 4.3 現在のディレクトリツリー
+### 4.4 現在のディレクトリツリー
 
 ```text
 local-agent-mesh/
-├── .env.example             # ✅ シークレット・環境固有値のテンプレート
-├── .gitignore                # ✅
-├── README.md                 # ✅ セットアップ手順
-├── pyproject.toml            # ✅ Python 3.13 / uv / 依存関係定義
+├── .env                       # ✅ ユーザー作成済み。設定読み込み・Langfuse認証チェックとも確認済み
+├── .env.example               # ✅ シークレット・環境固有値のテンプレート
+├── .gitignore                 # ✅
+├── README.md                  # ✅ セットアップ手順
+├── pyproject.toml             # ✅ Python 3.13 / uv / 依存関係定義（langgraph-checkpoint-sqlite, pyyaml追加済み）
+├── uv.lock                    # ✅
 ├── config/
-│   └── default.yaml          # ✅ 調整パラメータ（モデル名、CostGuard閾値、キャッシュTTL）
+│   └── default.yaml           # ✅ 調整パラメータ（モデル名、CostGuard閾値、キャッシュTTL）
 ├── data/
-│   └── .gitkeep               # ✅ SQLite格納用（DBファイル自体は.gitignore対象）
+│   └── .gitkeep                # ✅ SQLite格納用（DBファイル自体は.gitignore対象）
 ├── docs/
-│   ├── initial_plan.md       # ✅ 初期案（経緯記録として残置）
-│   └── dev_plan.md           # ✅ 本ドキュメント
+│   ├── initial_plan.md        # ✅ 初期案（経緯記録として残置）
+│   └── dev_plan.md            # ✅ 本ドキュメント
 ├── src/
-│   ├── __init__.py           # ✅
-│   ├── main.py                # ✅(スタブのみ) CLIエントリーポイント。Phase 4で実装
-│   ├── config.py              # 未実装 — pydantic-settings + config/*.yaml統合
-│   ├── state.py                # 未実装 — LangGraph State定義
-│   ├── graph.py                # 未実装 — StateGraph構築
-│   ├── telemetry.py            # 未実装 — Langfuse計測・CostGuard
-│   ├── persistence.py          # 未実装 — checkpointer・実行履歴ログ
+│   ├── __init__.py            # ✅
+│   ├── main.py                 # ✅(スタブのみ) CLIエントリーポイント。Phase 4で実装
+│   ├── config.py               # ✅ .env + config/*.yaml統合、起動時バリデーション
+│   ├── state.py                 # ✅ AgentState / QAEvaluation / ConversationTurn
+│   ├── graph.py                  # ✅ StateGraph配線（ノード本体はPhase 2でスタブ解消）
+│   ├── telemetry.py               # ✅ Langfuse計測・CostGuard
+│   ├── persistence.py             # ✅ checkpointer・query_history・search_cacheテーブル
+│   ├── prompts.py                  # ✅ プロンプトインジェクション対策・コンテキスト最適化
+│   ├── llm_client.py                # ✅ LM Studio共有ヘルパー（response_format構造化出力）
+│   ├── context.py                    # ✅ AppContext（各種クライアントの共有コンテナ）
 │   ├── agents/
-│   │   ├── __init__.py        # ✅
-│   │   ├── router.py           # 未実装
-│   │   ├── researcher.py       # 未実装
-│   │   ├── analyst.py          # 未実装
-│   │   ├── nutritionist.py     # 未実装
-│   │   └── qa.py                # 未実装
+│   │   ├── __init__.py         # ✅
+│   │   ├── router.py            # ✅ ルーティング判定（LM Studio、実LLM疎通確認済み）
+│   │   ├── researcher.py        # ✅ Web調査（LM Studio+Serper、LM Studio側は実LLM疎通確認済み）
+│   │   ├── analyst.py           # ✅ 純粋推論（LM Studio、実LLM疎通確認済み）
+│   │   ├── nutritionist.py      # ✅ レシピ生成+NGキーワードガードレール（実LLM疎通確認済み）
+│   │   ├── map_agent.py         # ✅ 場所検索（LM Studio+Serper Places、LM Studio側は実LLM疎通確認済み）
+│   │   └── qa.py                 # ✅ QA評価・Fallback・Degraded（実LLM/実Claude疎通確認済み）
 │   └── tools/
-│       ├── __init__.py        # ✅
-│       ├── serper.py           # 未実装
-│       ├── maps.py             # 未実装
-│       └── cache.py            # 未実装
+│       ├── __init__.py         # ✅
+│       ├── serper.py            # ✅ Serper Web検索クライアント。実APIで疎通確認済み
+│       ├── maps.py              # ✅ Serper Placesクライアント（実API未検証）
+│       └── cache.py             # ✅ SearchCache（SQLite、provider+query+paramsキー）
 └── tests/
-    ├── __init__.py            # ✅
-    └── test_agents.py          # 未実装
+    ├── __init__.py             # ✅
+    └── test_agents.py           # 未実装
 ```
 
 ---
@@ -262,23 +297,23 @@ local-agent-mesh/
 ### Phase 1: 開発環境 & 基盤セットアップ
 - [x] `pyproject.toml` の作成
 - [x] `.env.example` / `config/default.yaml` の作成
-- [ ] `config.py`: `.env` + `config/default.yaml` 統合読み込みロジックの実装
-- [ ] Langfuse 初期化ラッパーおよびカスタムSpanユーティリティ（APIコスト記録用）の実装
+- [x] `config.py`: `.env` + `config/default.yaml` 統合読み込みロジックの実装
+- [x] Langfuse 初期化ラッパー（`init_telemetry`/`traced_call`）の実装
 
 ### Phase 2: 各エージェント & ツールの実装
-- [ ] `tools/serper.py`: Serper API クライアント（tenacityによるリトライ、Langfuse Span連携）
-- [ ] `tools/maps.py`: Serper Places / Maps クライアント
-- [ ] `tools/cache.py`: SQLiteベースの検索結果キャッシュ
-- [ ] `agents/nutritionist.py`: 安全制約・レシピ生成プロンプトの実装
-- [ ] `agents/analyst.py`: 構造化分析プロンプトの実装
-- [ ] `agents/qa.py`: 構造化チェック方式の自己評価ロジック & Claude Fallback実行部
-- [ ] `telemetry.py`: CostGuard（コスト累積管理・ハードブロック判定）の実装
+- [x] `tools/serper.py`: Serper API クライアント（tenacityによるリトライ、Langfuse Span連携、`prompts.wrap_external_content`でスニペットをラップ）。5xx/接続エラーのみリトライし4xxはリトライしない設計。実APIで疎通確認済み
+- [x] `tools/maps.py`: Serper Places / Maps クライアント（serper.pyと同様の設計を踏襲）
+- [x] `tools/cache.py`: SQLiteベースの検索結果キャッシュ（`search_cache`テーブルは`persistence.py`で作成済み）
+- [x] `agents/router.py`: ルーティング判定 + 毎ターンの一時フィールドリセット契約（`graph.py`のrouter_nodeドキストリング参照）
+- [x] `agents/researcher.py`, `agents/analyst.py`, `agents/nutritionist.py`, `agents/map_agent.py`
+- [x] `agents/qa.py`: 構造化チェック方式の自己評価ロジック（`state.QAEvaluation`を使用）& Claude Fallback/Degraded実行部
+- [x] `telemetry.py`: CostGuard（コスト累積管理・ハードブロック判定）の実装
 
 ### Phase 3: LangGraph ステートマシンの統合
-- [ ] `state.py`: エージェント間で引き渡す `AgentState` Pydantic モデル定義
-- [ ] `graph.py`: StateGraph の構築（Router -> 各Agent -> QA -> CostGuard -> Fallback/Degraded -> End）
-- [ ] `persistence.py`: SqliteSaver checkpointer と `query_history` ログの実装
-- [ ] コンテキスト長最適化（前段の要約データのみを渡すステート更新処理）
+- [x] `state.py`: エージェント間で引き渡す `AgentState` Pydantic モデル定義（`conversation_history`含む）
+- [x] `graph.py`: StateGraph の構築（Router -> 各Agent -> QA -> (finalize | CostGuard -> Fallback/Degraded -> finalize) -> End）。ノード本体はPhase 2でスタブ解消
+- [x] `persistence.py`: SqliteSaver checkpointer と `query_history` ログの実装
+- [x] コンテキスト長最適化（`prompts.recent_context`で直近ターンを切り詰め）
 
 ### Phase 4: 動作検証 & CLIインターフェース
 - [ ] `main.py`: インタラクティブにクエリを投入できるCLIの実装（`history`/`show`サブコマンド含む）
@@ -290,13 +325,24 @@ local-agent-mesh/
 ## 6. 開発環境（ハマった点・回避策）
 
 * `uv 0.12.4` インストール済みを確認。`uv python list` で `cpython-3.13.15-linux-x86_64-gnu` を含む複数のPython 3.13ビルドが利用可能なことを確認済み（`uv sync`時に自動解決される想定）。
-* `pyproject.toml` のビルドバックエンドは `hatchling` を採用（`packages = ["src"]`）。`python3 -c "import tomllib; ..."` でTOML構文の妥当性を確認済み（依存解決自体は未検証。`uv sync`はユーザー側で実行予定）。
-* 現時点で特記すべき詰まりポイントはなし。
+* `pyproject.toml` のビルドバックエンドは `hatchling` を採用（`packages = ["src"]`）。
+* **`langgraph-checkpoint-sqlite` と `pyyaml` は当初 `pyproject.toml` に未記載だった。** `SqliteSaver`（`langgraph.checkpoint.sqlite`）は`langgraph`本体とは別パッケージ、`pyyaml`は`config/default.yaml`読み込みに必須だが間接依存でしかなく`.venv`に実体がなかった。`uv add langgraph-checkpoint-sqlite pyyaml`で解決（`aiosqlite`, `sqlite-vec`が付随してインストールされる）。
+* **Langfuse SDKはv4系（`langfuse==4.14.4`、OTelベース）。** 本ドキュメントで当初参照していたv2系API（`langfuse_context.span()`等）は存在しない。実際は`get_client().start_as_current_observation(name=..., as_type=...)`（コンテキストマネージャ）+ `.update(usage_details=..., cost_details=..., output=...)`、認証確認は`Langfuse(...).auth_check() -> bool`。ライブラリのソース（`inspect.signature`）を直接確認して実装した。
+* **LangGraphの`StateGraph`はPydantic `BaseModel`を`state_schema`にそのまま使え、`context_schema`+`Runtime[ContextT]`でノード・条件分岐関数の両方に共有オブジェクト（設定・CostGuard等）を注入できる（`langgraph==1.2.11`で動作確認済み）。** ノード/条件分岐関数の第2引数に`runtime: Runtime[ContextT]`を書くだけで良く、追加の登録は不要。
+* **`add_conditional_edges`は`path_map`（第3引数）を渡さないと、`draw_mermaid()`で分岐先が正しく描画されない。** 実行時のルーティング自体はpath_map無しでも動くが、可視化・到達可能性チェックのため、返しうる全ノード名をリストまたはdictで明示的に渡すこと。
+* **`AppContext`は`graph.py`ではなく独立した`context.py`に置く。** `graph.py`がagents/*.pyをimportし、agents/*.pyもAppContextの型を必要とするため、`graph.py`内にAppContextを定義すると循環importになる。
+* **OpenAI SDK (`openai==3.3.1`) の `client.chat.completions.parse(response_format=<Pydanticモデル>)`** で構造化出力のリクエスト送信・レスポンスのパース・バリデーションまで一括で行える（JSON Schemaを手動生成する必要はない）。`message.parsed`が結果、`message.refusal`が拒否時の理由。
+* **Anthropic SDK (`anthropic==1.0.0`)** は `client.messages.create(model=..., max_tokens=..., system=..., thinking={"type": "adaptive"}, messages=[...])`。レスポンスの`usage.input_tokens`/`usage.output_tokens`から実測コストを計算し、`CostGuard.record_cost`に渡す設計にした（Claude側のusage APIで正確な値が取れるため、固定額の見積りは使わない）。
+* **（解消済み・2026-08-23）当初サンドボックス環境からLM Studio（WSLホスト`172.26.160.1:1234`）へ接続できずタイムアウトしていた問題。** ローカルLLMを呼ぶ全エージェント（router/researcher/analyst/nutritionist/map_agent/qa）は、一旦モックの`OpenAI`クライアント（`unittest.mock.MagicMock`で`chat.completions.parse`をスタブ）でロジックのみオフライン検証していたが、本セッションでユーザー環境から実LM Studioへの疎通・構造化出力を確認できた。**切り分けの経緯**: ポートを`1234`→`12345`に変更しても同じくタイムアウトし、かつユーザーのWindows端末自身から`http://172.26.160.1:12345`（WSL用仮想アダプタのIP）にアクセスしても応答がない一方`http://localhost:12345`には応答があったため、WSL⇔Windows間のファイアウォールではなく**LM Studioのサーバーが`127.0.0.1`のみにバインドされ「ローカルネットワークへの公開」がOFFだったこと**が原因と特定。当該設定をONにして解消。また`.env`の`LM_STUDIO_MODEL`がLM Studioの返す実際のモデルID（`google/gemma-4-26b-a4b`、`google/`プレフィックスあり）と不一致だったため修正した。同様の症状（WSLからは疎通不可・Windows側でもゲートウェイIP経由だと不可）が今後別のローカルサーバー（他のLLMランタイム等）でも起きうるので、まずWindows側で`localhost` vs ゲートウェイIPの疎通差分を確認する切り分け手順を踏むこと。
+* **（解消済み・2026-08-23）Anthropicアカウントのクレジット残高不足。** `fallback_node`はリクエストがAPIに正しく到達し、モデル名`claude-sonnet-5`も受理されたが、`invalid_request_error`（残高不足）で応答は得られなかった。ユーザーがクレジット追加後、`claude-haiku-4-5`での疎通、および`fallback_node`本体（実際の応答生成＋CostGuardへのコスト記録）まで確認済み。
+* **オフラインテストで実装漏れを1件発見・修正**: `nutritionist_node`のNGキーワードガードレール（`NutritionistOutput.contains_allergen_warning`）が計算されるだけで戻り値のdictに反映されておらず、ユーザーに一切届かない状態だった。回答冒頭に警告文を付与するよう修正済み（agents/nutritionist.py参照）。
+* **検証スクリプトで`init_telemetry(settings)`を呼ばずに`structured_completion`（内部で`traced_call`→Langfuseのグローバルクライアントを使用）を呼ぶと、「Langfuse client initialized without public_key」という警告が出る。** これはコード側の不具合ではなく、Langfuseのグローバルクライアントは`init_telemetry()`実行時に初めてキー付きで登録される設計のため。アプリ本体（`main.py`）では起動時に`init_telemetry()`を呼ぶため問題にならないが、アドホックな検証スクリプトを書く際は呼び忘れに注意する。
 
 ---
 
 ## 7. 次のセッションで最初にやること
 
-1. ユーザーが `uv sync` を実行済みであることを確認する
-2. Phase 1の残タスクである `src/config.py`（pydantic-settingsによる`.env`読み込み + `config/default.yaml`読み込みの統合、起動時バリデーション、有効な設定のINFOログ出力）から着手する
-3. 続けて `telemetry.py`（Langfuseラッパー + CostGuard）の実装に進む
+1. `main.py`（CLI実体）を実装する。`AppContext`の構築（LM Studio/Serper/Maps/Anthropicクライアントの初期化）、`get_checkpointer`/`get_connection`/`ensure_schema`の呼び出し、`thread_id`発行、`history`/`show`サブコマンドを含む
+2. `tests/test_agents.py`: 今回オフラインで書いた手動検証スクリプトをpytestのテストとして正式化する（モックLM Studioクライアントのフィクスチャ化）
+3. `main.py`実装後、グラフ全体（router→専門エージェント→qa→(finalize|fallback/degraded)→END）をエンドツーエンドで一度通し、Langfuseダッシュボード上でトレースが一気通貫で記録されるか確認する
+4. `tools/maps.py`（Serper Places）は実API未検証のまま。Serperクォータに余裕があるタイミングで疎通確認を行う

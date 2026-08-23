@@ -1,0 +1,14 @@
+# コードを変更せずに調整したいパラメータをここに置く。
+# シークレット・環境固有値(APIキー、エンドポイント等)は .env 側に置く(混在させない)。
+
+claude:
+  qa_model: claude-haiku-4-5
+  fallback_model: claude-sonnet-5
+
+cost_guard:
+  warn_threshold_usd: 8.0
+  hard_limit_usd: 10.0
+  period: monthly # monthly | daily
+
+cache:
+  ttl_hours: 24

@@ -1,0 +1,25 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: local-agent-mesh-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # ChainlitのSQLAlchemyDataLayerが要求するスキーマ。公式パッケージにschema.sqlは
+      # 同梱されておらず、chainlit-community(Chainlit/chainlit-community)から取得したもの。
+      # コンテナ初回起動時のみ自動実行される(postgres_dataが空の場合)。
+      - ./docker/chainlit_schema.sql:/docker-entrypoint-initdb.d/01_chainlit_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:

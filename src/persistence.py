@@ -17,9 +17,17 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from src.state import QAEvaluation
+from src.state import AgentCallRecord, AgentState, ConversationTurn, QAEvaluation
+
+# AgentState内のカスタムPydantic型を明示的に許可リスト化する。指定しない場合、
+# LangGraphは「全て許可(警告付き)」にフォールバックし、将来のバージョンでは
+# デフォルトでブロックされる(実機確認済みの警告: "Deserializing unregistered type ...")。
+_CHECKPOINT_SERDE = JsonPlusSerializer(
+    allowed_msgpack_modules=[AgentState, ConversationTurn, QAEvaluation, AgentCallRecord]
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS query_history (
@@ -78,7 +86,7 @@ def get_checkpointer(db_path: Path) -> SqliteSaver:
     """LangGraph用のcheckpointerを構築する。アプリ管理テーブルとは別の接続を使う。"""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path, check_same_thread=False)
-    saver = SqliteSaver(conn)
+    saver = SqliteSaver(conn, serde=_CHECKPOINT_SERDE)
     saver.setup()
     return saver
 

@@ -14,6 +14,7 @@
 * **フルスタック可視化**: LLMのトークン数に加え、非LLM外部API（Serper, Maps等）の実行回数・推定コストを Langfuse 上で一元追跡する。
 * **コスト上限の強制**: 月次/日次のコスト上限に達した場合、Claude Fallbackを自動的に無効化する（ハードブロック）。
 * **運用前提**: 本システムはGeminiの外部検索機能が利用不可の場合の代替手段として使う。したがって**利用時は必ずユーザーがLM Studioを事前に起動している**ことが前提となり、LM Studio自体の障害検知・自動フォールバック機構は設計上不要とする（詳細は2.5節）。
+* **インターフェース**: Chainlit（Webベースのチャットインターフェース）。CLIではない（詳細は2.9節）。
 
 ---
 
@@ -75,6 +76,52 @@
 * **状態設計上の注意点**: `agent_calls`/`citations`は「このターン内で累積し、次ターン開始時に空へリセットする」フィールドのため、LangGraphの`operator.add`リデューサは使わず、各ノードが`state.xxx + [新規分]`を明示的に返す方式にした（`operator.add`だと空リストでのリセットが効かず、前ターンの値が残ってしまうため）。また、Managerはターン内で複数回呼ばれるノードになったため、旧Routerの「毎回無条件リセット」はできず、`loop_count == 0`を「新しいターンの開始」の代理指標として使っている
 * ⚠️ **既知の限界**: Manager finalizeは1回・新規エージェント呼び出しなしの設計であるため、QAの懸念が「エージェントの再調査でしか解消できない」性質だった場合は結局Claude Fallbackに落ちる。ローカルLLM呼び出し自体は`$0`のためコスト増の主因はSerper呼び出し回数増とレイテンシであり、Claude Fallback発動率はむしろ下がる可能性があるが、実運用での発動率の変化は継続観察が必要（未実施）
 
+### 2.9 インターフェース：CLI → Chainlit（Webチャット）
+* **経緯**: `initial_plan.md`以来一貫してインタラクティブCLI（`main.py`）を前提にしていたが、真のフォローアップ質問対応（2.4節）を実装した結果、「複数ターンの会話を`thread_id`で維持する」というUX自体はチャットの形が自然に合うと判断。ユーザーからマルチターン継続を重視したチャットUIの要望があり再検討した
+* **検討した選択肢**: (a) 対話ループでCLIのまま`thread_id`を維持し続ける方式 (b) Chainlitのようなチャット特化フレームワークでWeb UI化 (c) ゼロからのフロントエンド構築
+* **不採用**: (a) — 実装コストは最小だが、ユーザーが希望する「チャットらしい体験」（履歴サイドバー、マルチセッション等）には別途UIを被せる必要があり、結局(b)の価値に近づける。(c) — 個人ユースのツールにフルスクラッチのフロントエンドは過剰投資
+* **採用**: (b) Chainlit。理由: `dev_plan.md`のコア要件（1.2節）にCLI/スクリプト実行・ヘッドレス運用への言及は元々なく、CLI固有の利点（自動化・非対話実行・サーバー非依存）はこのプロジェクトの要件に含まれていなかったため、CLIへのこだわりを持つ理由がないと判断
+* **影響を受ける既存設計**:
+  - 旧`history`/`show`CLIサブコマンド計画（7節）は不要。Chainlitのセッション/履歴表示機能で代替する。ただし監査用の`query_history`テーブル自体はバックエンドとして引き続き記録する
+  - CostGuardの「CLI上に警告バナー表示」（3.3節）は「UI上に常時表示」に一般化する（後述）
+  - `main.py`という単一のCLIエントリーポイント前提を、Chainlitの`@cl.on_message`等のイベントハンドラでグラフを呼ぶ形に置き換える
+* **追加要件（実装時に確定）**: CostGuardの警告/ハードブロック状態は、発火した瞬間の1メッセージとしてではなく、**セッション中は常時ユーザーに見える形**で表示する。ChainlitのCustomElement/Header等の永続UI要素は、リフレッシュ/`on_chat_resume`時に表示が消える既知バグが複数報告されている（GitHub issue #2338, #2263, #2576等）ため採用せず、**毎ターンの応答後に`cost_guard.check()`を独立して呼び、条件を満たす限り毎回の応答メッセージ先頭に警告文を付与する**方式にした（`src/app.py`の`on_message`）。グラフ内部の`cost_guard_check_node`はQA不合格時のFallbackゲート専用で、QAが1発合格した場合は通らないため、UI表示用にはこの独立チェックが必要
+* **スレッド履歴機能の要否**: ユーザーから「複数の過去会話を一覧から選んで再開したい」という明示要件があったため、Chainlit標準の全機能版（サイドバーからスレッド一覧・再開）を採用。詳細は2.11節
+
+### 2.10 Langfuseトレースのクエリ単位グルーピング（`propagate_attributes`）
+* **発見の経緯**: 実装済みの`traced_call()`（各LLM/ツール呼び出しをラップ）が、`graph.invoke()`全体を包むトップレベルのtraceを一切持たないことが判明。Langfuse v4はOTelベースで、明示的な親spanがない限り`start_as_current_observation()`は毎回独立したtraceを作るため、1クエリ内でManagerが複数回判断し複数エージェントを呼んでも、Langfuse上ではバラバラの無関係なtraceとして表示されてしまう状態だった
+* **採用**: `graph.invoke()`の呼び出し箇所（Chainlitの`@cl.on_message`ハンドラ）で、1クエリを1つのトップレベルspanとして開始し、その中で`propagate_attributes(session_id=thread_id, trace_name="query")`を使う
+  ```python
+  with langfuse.start_as_current_observation(name="query", as_type="span"):
+      with propagate_attributes(session_id=thread_id, trace_name="query"):
+          result = graph.invoke(state, config=...)
+  ```
+  - 外側のspanが「1クエリ＝1trace」を作る
+  - `session_id=thread_id`により、同一会話（マルチターン）の複数クエリをLangfuseの「セッション」機能でグルーピングできる（`thread_id`をそのまま流用）
+* **理由**: `propagate_attributes`はLangfuse SDKが提供する、まさにこの用途（trace/session単位の属性伝播）向けの公式機構であり、自前でtrace_idを手動管理するより堅牢
+* **実装済み**: `telemetry.py`の`traced_query(session_id)`として実装。`src/app.py`の`_run_query()`（`graph.invoke()`と同一の同期関数内）から使う。**重要な制約**: Langfuseのコンテキスト伝播はスレッドローカルなcontextvarに依存するため、「traceを開く」と「`graph.invoke()`を呼ぶ」は同一の同期関数の中で行う必要がある。Chainlitの`@cl.on_message`は非同期のため、`cl.make_async()`でこの同期関数ごとラップする設計にした
+
+### 2.11 Chainlitのスレッド履歴：SQLite想定 → PostgreSQL + docker-compose
+* **初期案**: `chainlit-sqlalchemy[sqlite]`というパッケージでSQLiteのまま実装する想定だった
+* **判明した事実（実装時に発見。推測ではなく実機調査）**:
+  1. `chainlit-sqlalchemy[sqlite]`はPyPIに実在しない（`uv add`で解決失敗）
+  2. データレイヤー本体はChainlit本体(`chainlit==2.11.1`)に`chainlit.data.sql_alchemy.SQLAlchemyDataLayer`として同梱されているが、動作には別途`sqlalchemy`が必要
+  3. 必要なスキーマ（`chainlit-community`リポジトリの`schema.sql`）は`UUID`・`JSONB`・`TEXT[]`というPostgreSQL固有の型を使っており、SQLiteには存在しない
+  4. Pythonコード側（`sql_alchemy.py`）も`tags`カラムにPythonの`list`をそのままバインドパラメータとして渡しており、Postgresドライバ(asyncpg)による自動配列変換が前提。SQLite/aiosqliteではこの変換が効かず実行時エラーになる
+  - つまりChainlit公式のSQLAlchemyDataLayerは実質PostgreSQL専用で、「SQLite対応」という情報はコミュニティ由来の不正確な情報だった
+* **検討した選択肢**: (a) ローカルPostgreSQLをdocker-composeで追加 (b) 自前でSQLite向けのBaseDataLayer実装を書く (c) Chainlit標準の履歴UIを諦め、`query_history`テーブルから簡易的な一覧を自前で出す
+* **採用**: (a) ローカルPostgreSQL + docker-compose。ユーザーの明示選択。Chainlit公式のデータレイヤーをそのまま使え、複数スレッドの一覧・再開機能がフル機能で動く
+* **実装内容**:
+  - `docker-compose.yml`: `postgres:16-alpine`。`docker/chainlit_schema.sql`（chainlit-communityから取得した実物）を`/docker-entrypoint-initdb.d/`にマウントし、コンテナ初回起動時に自動でテーブル作成
+  - 接続情報は`.env`の`POSTGRES_USER`/`POSTGRES_PASSWORD`/`POSTGRES_DB`/`POSTGRES_HOST`/`POSTGRES_PORT`（`config.py`の`Secrets`に追加、`chainlit_database_url`プロパティで`postgresql+asyncpg://...`形式に組み立てる）
+  - 実機で`create_user`/`get_user`等の実際のクエリ発行まで動作確認済み
+* **`CHAINLIT_AUTH_SECRET`の扱い**: `Secrets`は`extra="forbid"`のため、Chainlit自身が内部で読む(このコードからは参照しない)値であっても、.env内の正規のキーとして宣言しないと起動時エラーになることを実機で確認。`chainlit_auth_secret: SecretStr`として`Secrets`に追加した（未使用でも宣言する）
+* ⚠️ **既知の限界**: Postgresコンテナが常時起動している必要がある（`docker compose up -d`）。個人ユースでの「固定費ゼロ・運用の手間ゼロ」（1.2節）という当初方針からは若干後退するが、Dockerコンテナ自体の金銭コストは$0であり、ユーザーが複数スレッド履歴機能を明示的に希望したためのトレードオフとして許容
+* **不具合の発見・修正（2026-08-26）**: スレッドをresumeして質問すると回答がライブ表示されず、リフレッシュしても復活しない不具合が発生。`chainlit run`のログに`UndefinedColumnError: column "defaultOpen" of relation "steps" does not exist`という警告（エラーではなくWARNINGログ止まり）が出ていたことから調査
+  - **判明した事実（実機調査）**: `docker/chainlit_schema.sql`は`chainlit-community`から取得した特定時点のスナップショットに過ぎず、pinしている`chainlit==2.11.1`が実際に要求する`StepDict`（`.venv`内`chainlit/step.py`）と食い違っていた。`steps`テーブルに`defaultOpen`/`autoCollapse`/`command`/`modes`/`icon`の5カラムが不足しており、`default_open`/`auto_collapse`は`None`ではなく`False`がデフォルト値のため**毎回のメッセージ送信で必ずこのエラーが発生**し、全メッセージのPostgres永続化がサイレントに失敗していた（`sql_alchemy.py`の`execute_sql`が例外を`logger.warning`で握りつぶし再送出しない設計のため、アプリ自体はクラッシュせず気づきにくい）
+  - **対処**: `docker/chainlit_schema.sql`の`steps`テーブルに不足5カラムを追加。開発環境では既存データを破棄可としてよかったため`docker compose down -v && docker compose up -d`で再初期化して解決を確認（本番相当のデータがある場合は`ALTER TABLE`での追加が必要）
+  - **教訓**: `chainlit-community`のようなコミュニティ提供スキーマは、pinしているバージョンとのズレを前提に扱う。かつこの種のズレはChainlit側で起動時エラーではなくWARNINGログに握りつぶされるため、「起動ログにエラーが出ていない」だけでは正常動作の確認にならない。動作確認時はWARNINGログも見る必要がある
+
 ---
 
 ## 3. 技術スタック & ドメイン固有の前提条件
@@ -84,6 +131,8 @@
 | レイヤー | 採用技術 / サービス | 用途・選定理由 |
 | :--- | :--- | :--- |
 | **Language & Env** | Python 3.13, uv | 基本開発環境、型安全な開発、高速な依存解決 |
+| **UI** | Chainlit | Webベースのチャットインターフェース。CLIではない（2.9節） |
+| **UI認証・スレッド履歴** | Chainlit `password_auth_callback` + `SQLAlchemyDataLayer` + PostgreSQL（docker-compose） | 複数スレッドの一覧・再開機能。ChainlitのデータレイヤーはPostgres専用（2.11節） |
 | **Local LLM Host** | LM Studio (`http://localhost:1234/v1`) | Gemma 4 26B A4B（MoE / OpenAI互換APIエンドポイント） |
 | **Orchestration** | LangGraph, Pydantic v2 | 状態管理（StateGraph）、型定義、構造化出力 |
 | **Config（シークレット・環境固有値）** | pydantic-settings + `.env` | APIキー・エンドポイント。起動時バリデーション、`SecretStr`で誤ログ防止 |
@@ -92,7 +141,7 @@
 | **Search API** | Serper API (Google Search / Places) | 高速・低コスト（$0.001/req）なWeb/位置情報検索 |
 | **Fallback LLM** | Anthropic API (Claude) | QA判定時・高難度クエリの品質保証（2.1節） |
 | **Retry** | tenacity | Serper/Anthropic API呼び出しの指数バックオフ |
-| **Cache / Persistence** | SQLite | 検索・推論結果キャッシュ、会話状態(checkpointer)、実行履歴ログ |
+| **Cache / Persistence** | SQLite | 検索・推論結果キャッシュ、会話状態(checkpointer)、実行履歴ログ。ChainlitのスレッドDB(PostgreSQL)とは別ファイル・別インフラ |
 | **Logging** | 標準 `logging` | 構造化ログ出力、Langfuseと併用。起動時に有効な設定・モデルをINFOログへ出力する |
 
 設定は両方とも起動時にスキーマ検証（pydantic）を通し、キー欠落や型不一致は起動時エラーにする（実行時まで持ち越さない）。
@@ -256,39 +305,56 @@ Serper等の外部コンテンツをエージェントに取り込む際の軽�
 - [x] `graph.py`: 全10ノードを実装済み関数で配線（スタブ0件）。コンパイル確認済み
 - [x] 6エージェント全てをモックLM Studio/tools クライアントでオフラインロジック検証済み（メッセージ構築・構造化出力の消費・状態更新dictの形）に加え、router/qa/analyst/nutritionist/researcher/map_agentの構造化出力を実LM Studioで疎通確認済み（2026-08-23、詳細は4.3節）
 
-### 4.3 未実装
-- [ ] `main.py`（CLI実体。現状は`NotImplementedError`のスタブのみ）
+### 4.3 完了（Phase 4: Chainlit UI・インターフェース移行、2.9〜2.11節）
+- [x] `docker-compose.yml` + `docker/chainlit_schema.sql`: PostgreSQL（`postgres:16-alpine`）。コンテナ初回起動時にスキーマ自動作成を実機確認済み（5テーブル）
+- [x] `config.py`: `Secrets`に`chainlit_auth_secret`/`app_username`/`app_password`/`postgres_*`を追加、`chainlit_database_url`プロパティ実装
+- [x] `telemetry.py`: `traced_query(session_id)`実装（2.10節）
+- [x] `persistence.py`の`get_checkpointer`: `JsonPlusSerializer`に`AgentState`/`ConversationTurn`/`QAEvaluation`/`AgentCallRecord`を明示的に許可リスト化。実機で「将来ブロックされる」警告が出ることを発見し対処済み
+- [x] `src/app.py`（新規）: Chainlitアプリ本体。`password_auth_callback`、`data_layer`、`on_chat_start`/`on_chat_resume`、`on_message`（`cl.make_async`で同期の`_run_query`をラップ、CostGuard状態を毎回チェックして警告文を応答に付与、`query_history.record`呼び出し）
+- [x] `src/main.py`削除、`pyproject.toml`の`[project.scripts]`削除、`README.md`をChainlit起動手順に更新
+- [x] 実機検証: `SQLAlchemyDataLayer`経由のPostgres接続・`create_user`/`get_user`の実クエリ発行、`chainlit run src/app.py`の起動（設定読込→Langfuse接続→サーバー起動→ログイン画面表示のログを確認）、HTTPレベルでの`/auth/config`応答確認、`auth_callback()`関数を直接呼び出しての認証ロジック確認（正しい資格情報→`User`、誤り→`None`）
+- [x] `graph.invoke()`の戻り値の形を簡易グラフで実機検証: **dictを返すが、ネストしたPydanticモデル（`ConversationTurn`/`AgentCallRecord`/`QAEvaluation`）はdictの値としてPydanticインスタンスのまま保持される**（`result["agent_calls"][0].agent`のように属性アクセスする。`["agent"]`ではない）。2ターン目に新規`AgentState`インスタンスを渡しても`conversation_history`(reducer付き)が正しく累積されることも確認済み
+- ✅ **ブラウザでのE2E動作確認済み（2026-08-23、ユーザー確認）**: ログイン→複数回のメッセージ送信→応答表示まで一連の動作が成功。`cl.make_async`によるsync/asyncブリッジ、Manager→エージェント→QA→最終応答というグラフ実行がChainlitの非同期ハンドラ内で正しく動くことを実地確認
+- ✅ **スレッドresume後のライブ表示・リフレッシュ耐性を実機確認済み（2026-08-26、ユーザー確認）**: `docker/chainlit_schema.sql`のカラム不足バグ（2.11節参照）を修正後、resumeしたスレッドで送った質問の回答がライブ表示され、リフレッシュしても消えないことを確認
+- ⚠️ **未確認**: CostGuard警告バナーの表示、Langfuseでのtrace/sessionグルーピング（2.10節）
+- ⚠️ **開発環境上の注意**: 実装中、`.env`の`APP_PASSWORD`/`POSTGRES_PASSWORD`が別スレッド（同時進行中のセッション）によって書き換えられたと見られる事象が発生した。値そのものは正しく機能している（Postgresコンテナ・アプリとも現在の値で一致）が、複数スレッドが同一`.env`を同時編集する運用には注意が必要
+
+### 4.4 未実装
 - [ ] `tests/test_agents.py`
 - ✅ **LM Studio疎通確認済み（2026-08-23）**: `.env`の`LM_STUDIO_BASE_URL`は`http://172.26.160.1:12345/v1`（ポートを12345に変更）、`LM_STUDIO_MODEL`は`google/gemma-4-26b-a4b`（LM Studioが実際に返すモデルIDと一致させるため`gemma-4-26b-a4b`から修正）。6エージェント全てで`response_format`+JSON Schemaによる構造化出力の疎通を確認。**切り分けメモ**: 当初`172.26.160.1:1234`宛にタイムアウトしていたが、Windows側から`localhost`では応答するのに`172.26.160.1`（WSL用仮想アダプタのIP）では応答しない状態だったため、ファイアウォールではなく**LM Studio側のサーバーが`127.0.0.1`のみにバインドされ、ローカルネットワークに公開されていなかったこと**が原因と特定。LM Studioの「ローカルネットワークへの公開」設定を有効化して解消（6節に詳細追記）
 - ✅ **Anthropicクレジット残高問題は解消済み（2026-08-23）**: `claude-haiku-4-5`で疎通確認、`fallback_node`（`claude-sonnet-5`）でも実際に応答生成・コスト記録（CostGuard累計`$0.004826`）まで確認済み
 - ⚠️ **`tools/maps.py`は実API未検証**: Serper検索APIクォータを消費しないよう、serper.pyでの疎通確認で設計の妥当性を代表確認するに留めた
 - ⚠️ **Manager主導ループ（2.8節）: 単一エージェント委任経路とQAフィードバックループは実LM Studioで確認済みだが、異なる専門エージェント間の実際のリレー（researcher→nutritionist等）は未観測**（4.2節参照。コード上は正しく配線されておりモックでは確認済みなので、機能欠陥ではなくローカルモデルの計画傾向の問題。より複合的なクエリでの追加観察が必要）
+- ✅ **ブラウザでのE2E動作確認済み**（4.3節参照）: ログイン→メッセージ送信→Manager〜QA〜応答表示。スレッド履歴の一覧・再開は未確認
 
-### 4.4 現在のディレクトリツリー
+### 4.5 現在のディレクトリツリー
 
 ```text
 local-agent-mesh/
-├── .env                       # ✅ ユーザー作成済み。設定読み込み・Langfuse認証チェックとも確認済み
+├── .env                       # ✅ 全シークレット設定済み。複数スレッドで同時編集中のため注意（4.3節）
 ├── .env.example               # ✅ シークレット・環境固有値のテンプレート
-├── .gitignore                 # ✅
-├── README.md                  # ✅ セットアップ手順
-├── pyproject.toml             # ✅ Python 3.13 / uv / 依存関係定義（langgraph-checkpoint-sqlite, pyyaml追加済み）
+├── .gitignore                 # ✅ .chainlit/, .files/, postgres_dataも追加済み
+├── README.md                  # ✅ Chainlit起動手順に更新済み
+├── docker-compose.yml          # ✅ PostgreSQL（Chainlitスレッド履歴用）。起動・スキーマ自動作成確認済み
+├── pyproject.toml             # ✅ Python 3.13 / uv / 依存関係定義。[project.scripts]は削除済み(CLI廃止)
 ├── uv.lock                    # ✅
 ├── config/
-│   └── default.yaml           # ✅ 調整パラメータ（モデル名、CostGuard閾値、キャッシュTTL）
+│   └── default.yaml           # ✅ 調整パラメータ（モデル名、CostGuard閾値、キャッシュTTL、manager.max_loops）
 ├── data/
 │   └── .gitkeep                # ✅ SQLite格納用（DBファイル自体は.gitignore対象）
+├── docker/
+│   └── chainlit_schema.sql     # ✅ Chainlit公式データレイヤー用スキーマ（chainlit-communityから取得、PostgreSQL専用）
 ├── docs/
 │   ├── initial_plan.md        # ✅ 初期案（経緯記録として残置）
 │   └── dev_plan.md            # ✅ 本ドキュメント
 ├── src/
 │   ├── __init__.py            # ✅
-│   ├── main.py                 # ✅(スタブのみ) CLIエントリーポイント。Phase 4で実装
-│   ├── config.py               # ✅ .env + config/*.yaml統合、起動時バリデーション
+│   ├── app.py                  # ✅ Chainlitアプリ本体（旧main.pyを置き換え）
+│   ├── config.py               # ✅ .env + config/*.yaml統合、起動時バリデーション、Postgres/Chainlit認証設定込み
 │   ├── state.py                 # ✅ AgentState / QAEvaluation / ConversationTurn / AgentCallRecord(2.8節)
-│   ├── graph.py                  # ✅ StateGraph配線（ノード本体はPhase 2でスタブ解消）
-│   ├── telemetry.py               # ✅ Langfuse計測・CostGuard
-│   ├── persistence.py             # ✅ checkpointer・query_history・search_cacheテーブル
+│   ├── graph.py                  # ✅ StateGraph配線（全ノード実装済み）
+│   ├── telemetry.py               # ✅ Langfuse計測・CostGuard・traced_query(2.10節)
+│   ├── persistence.py             # ✅ checkpointer(msgpack許可リスト設定込み)・query_history・search_cacheテーブル
 │   ├── prompts.py                  # ✅ プロンプトインジェクション対策・コンテキスト最適化
 │   ├── llm_client.py                # ✅ LM Studio共有ヘルパー（response_format構造化出力）
 │   ├── context.py                    # ✅ AppContext（各種クライアントの共有コンテナ）
@@ -335,10 +401,14 @@ local-agent-mesh/
 - [x] `persistence.py`: SqliteSaver checkpointer と `query_history` ログの実装
 - [x] コンテキスト長最適化（`prompts.recent_context`で直近ターンを切り詰め）
 
-### Phase 4: 動作検証 & CLIインターフェース
-- [ ] `main.py`: インタラクティブにクエリを投入できるCLIの実装（`history`/`show`サブコマンド含む）
-- [ ] テスト実行（レシピ検索、ローカル検索、業務分析クエリでのLangfuseダッシュボード計測確認）
-- [ ] コスト上限到達シナリオの動作確認（ハードブロックが正しく機能するか）
+### Phase 4: 動作検証 & UI（Chainlit。CLIは不採用、2.9節）
+- [x] `docker-compose.yml` + `docker/chainlit_schema.sql`: PostgreSQL起動・スキーマ自動作成確認済み
+- [x] `telemetry.py`: `traced_query`（Langfuseのクエリ単位trace/session grouping、2.10節）
+- [x] `persistence.py`: checkpointerのmsgpack許可リスト設定（将来のブロック警告に対処）
+- [x] `src/app.py`: Chainlitアプリ本体（認証、データ永続化、`on_chat_start`/`on_chat_resume`/`on_message`）
+- [x] ブラウザでのE2E動作確認（ログイン→メッセージ送信→応答）。スレッド履歴の一覧・再開は未確認
+- [ ] テスト実行（レシピ検索、ローカル検索、業務分析クエリでのLangfuseダッシュボード計測確認。1クエリ=1traceになっているか）
+- [ ] コスト上限到達シナリオの動作確認（ハードブロックが正しく機能し、警告文がChainlit上に表示されるか）
 
 ---
 
@@ -356,14 +426,21 @@ local-agent-mesh/
 * **（解消済み・2026-08-23）当初サンドボックス環境からLM Studio（WSLホスト`172.26.160.1:1234`）へ接続できずタイムアウトしていた問題。** ローカルLLMを呼ぶ全エージェント（router/researcher/analyst/nutritionist/map_agent/qa）は、一旦モックの`OpenAI`クライアント（`unittest.mock.MagicMock`で`chat.completions.parse`をスタブ）でロジックのみオフライン検証していたが、本セッションでユーザー環境から実LM Studioへの疎通・構造化出力を確認できた。**切り分けの経緯**: ポートを`1234`→`12345`に変更しても同じくタイムアウトし、かつユーザーのWindows端末自身から`http://172.26.160.1:12345`（WSL用仮想アダプタのIP）にアクセスしても応答がない一方`http://localhost:12345`には応答があったため、WSL⇔Windows間のファイアウォールではなく**LM Studioのサーバーが`127.0.0.1`のみにバインドされ「ローカルネットワークへの公開」がOFFだったこと**が原因と特定。当該設定をONにして解消。また`.env`の`LM_STUDIO_MODEL`がLM Studioの返す実際のモデルID（`google/gemma-4-26b-a4b`、`google/`プレフィックスあり）と不一致だったため修正した。同様の症状（WSLからは疎通不可・Windows側でもゲートウェイIP経由だと不可）が今後別のローカルサーバー（他のLLMランタイム等）でも起きうるので、まずWindows側で`localhost` vs ゲートウェイIPの疎通差分を確認する切り分け手順を踏むこと。
 * **（解消済み・2026-08-23）Anthropicアカウントのクレジット残高不足。** `fallback_node`はリクエストがAPIに正しく到達し、モデル名`claude-sonnet-5`も受理されたが、`invalid_request_error`（残高不足）で応答は得られなかった。ユーザーがクレジット追加後、`claude-haiku-4-5`での疎通、および`fallback_node`本体（実際の応答生成＋CostGuardへのコスト記録）まで確認済み。
 * **オフラインテストで実装漏れを1件発見・修正**: `nutritionist_node`のNGキーワードガードレール（`NutritionistOutput.contains_allergen_warning`）が計算されるだけで戻り値のdictに反映されておらず、ユーザーに一切届かない状態だった。回答冒頭に警告文を付与するよう修正済み（agents/nutritionist.py参照）。
-* **検証スクリプトで`init_telemetry(settings)`を呼ばずに`structured_completion`（内部で`traced_call`→Langfuseのグローバルクライアントを使用）を呼ぶと、「Langfuse client initialized without public_key」という警告が出る。** これはコード側の不具合ではなく、Langfuseのグローバルクライアントは`init_telemetry()`実行時に初めてキー付きで登録される設計のため。アプリ本体（`main.py`）では起動時に`init_telemetry()`を呼ぶため問題にならないが、アドホックな検証スクリプトを書く際は呼び忘れに注意する。
+* **検証スクリプトで`init_telemetry(settings)`を呼ばずに`structured_completion`（内部で`traced_call`→Langfuseのグローバルクライアントを使用）を呼ぶと、「Langfuse client initialized without public_key」という警告が出る。** これはコード側の不具合ではなく、Langfuseのグローバルクライアントは`init_telemetry()`実行時に初めてキー付きで登録される設計のため。アプリ本体（`src/app.py`）では起動時に`init_telemetry()`を呼ぶため問題にならないが、アドホックな検証スクリプトを書く際は呼び忘れに注意する。
+* **Chainlit公式`SQLAlchemyDataLayer`はSQLite非対応（実質PostgreSQL専用）。** 詳細は2.11節。`pip install chainlit-sqlalchemy[sqlite]`という情報はPyPIに存在しないパッケージで、コミュニティ由来の不正確な情報だった。データレイヤー機能自体はChainlit本体に同梱されているが動作には別途`sqlalchemy`が必要、かつスキーマが`UUID`/`JSONB`/`TEXT[]`というPostgres専用型を使っている。「ドキュメント上SQLite対応と書かれている」ことを鵜呑みにせず、パッケージの実在確認・スキーマの実際の型・クエリコードのドライバ依存箇所を実機で確認してから採否を決めるべき、という教訓
+* **LangGraphの`JsonPlusSerializer`はデフォルトで未登録のカスタム型（Pydanticモデル等）を「警告付きで全て許可」する。** `LANGGRAPH_STRICT_MSGPACK=true`にすると将来デフォルトでブロックされる。`SqliteSaver(conn, serde=JsonPlusSerializer(allowed_msgpack_modules=[...]))`で使用する型を明示的に許可リスト化しておくと安全（`persistence.py`参照）。
+* **docker-composeの`.env`読み込みは`$`をシェル変数展開のように解釈する。** `CHAINLIT_AUTH_SECRET`にランダム生成された`$`を含む文字列が入っていたため、`docker compose up`実行時に`The "I" variable is not set`という警告が出た（実害はない。docker-compose.yml側で`${I}`のような形でその値を参照していないため）。今後.env内の値がdocker-compose側の変数展開ロジックと衝突しないか、`$`を含む生成シークレットを扱う際は留意する。
+* **`graph.invoke()`は必ずdictを返すが、`AgentState`内のネストしたPydanticモデル（`ConversationTurn`/`AgentCallRecord`/`QAEvaluation`）は再帰的にdict化されず、Pydanticインスタンスのまま値として残る。** `result["agent_calls"][0].agent`のように属性アクセスする必要があり、`result["agent_calls"][0]["agent"]`ではない(以前の設計メモの誤りをここで訂正)。
+* **（解消済み・2026-08-26）`docker/chainlit_schema.sql`の`steps`テーブルが`chainlit==2.11.1`の実装と食い違い、全メッセージのPostgres永続化がサイレントに失敗していた。** 詳細・調査経緯は2.11節。この種のスキーマ不整合はChainlit側で例外を再送出せず`logger.warning`止まりにする設計のため、アプリはクラッシュせず「起動ログにエラーが出ていない」ように見えてしまう。Chainlitのデータレイヤー関連で違和感のある挙動（履歴が反映されない等）が出た場合は、まずWARNINGログも含めてターミナル出力を確認すること。
 
 ---
 
 ## 7. 次のセッションで最初にやること
 
-1. `main.py`（CLI実体）を実装する。`AppContext`の構築（LM Studio/Serper/Maps/Anthropicクライアントの初期化）、`get_checkpointer`/`get_connection`/`ensure_schema`の呼び出し、`thread_id`発行、`history`/`show`サブコマンドを含む。`QueryHistoryStore.record`の`agents`引数には`state.agent_calls`から抽出したエージェント名リストを渡す（1エージェント固定ではなくなったため）
-2. `tests/test_agents.py`: 今回オフラインで書いた手動検証スクリプトをpytestのテストとして正式化する（モックLM Studioクライアントのフィクスチャ化。Manager単体ループの4シナリオ含む）
-3. `main.py`実装後、グラフ全体（manager⇄専門エージェントのループ→qa→(finalize|manager_finalize→qa→…|cost_guard_check→fallback/degraded)→END）をエンドツーエンドで一度通し、Langfuseダッシュボード上でトレースが一気通貫で記録されるか確認する
-4. `tools/maps.py`（Serper Places）は実API未検証のまま。Serperクォータに余裕があるタイミングで疎通確認を行う
-5. Manager主導ループが実際に**異なる専門エージェント間でリレーする**ケース（4.2節の既知の挙動参照）をより誘発しやすいクエリで観察する。必要であれば`_LOOP_SYSTEM_PROMPT`（`agents/manager.py`）の文言調整も検討する
+1. ✅ ~~ブラウザでのE2E動作確認（ログイン→メッセージ送信→応答）~~ 完了（2026-08-23、ユーザー確認）
+2. ✅ ~~スレッドresumeでのフォローアップ質問の応答表示~~ 完了（2026-08-26、ユーザー確認。`docker/chainlit_schema.sql`のカラム不足バグ修正込み、2.11節参照）。以下が残タスク
+3. Langfuse上で1クエリ＝1つのtrace（`session_id`=`thread_id`でグルーピング）にまとまっていることを確認する（2.10節）
+4. `tests/test_agents.py`: これまでオフラインで書いた手動検証スクリプトをpytestのテストとして正式化する（モックLM Studioクライアントのフィクスチャ化。Manager単体ループの4シナリオ含む）
+5. `tools/maps.py`（Serper Places）は実API未検証のまま。Serperクォータに余裕があるタイミングで疎通確認を行う
+6. Manager主導ループが実際に**異なる専門エージェント間でリレーする**ケース（4.4節の既知の挙動参照）をより誘発しやすいクエリで観察する。必要であれば`_LOOP_SYSTEM_PROMPT`（`agents/manager.py`）の文言調整も検討する
+7. `config/default.yaml`の`cost_guard.hard_limit_usd`を一時的に下げる等でハードブロックを誘発し、Chainlit上に警告文が表示されることを確認する

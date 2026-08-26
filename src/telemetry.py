@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from langfuse import Langfuse, get_client
+from langfuse import Langfuse, get_client, propagate_attributes
 from pydantic import BaseModel
 
 from src.config import CostGuardConfig, Settings
@@ -71,6 +71,27 @@ def traced_call(
         name=name, as_type=as_type, model=model, metadata=metadata
     ) as obs:
         yield obs
+
+
+@contextmanager
+def traced_query(session_id: str) -> Iterator[None]:
+    """1クエリ(graph.invoke())をLangfuseの1トップレベルtraceとして開始し、
+    session_id(=thread_id)を配下の全observationに伝播する(dev_plan.md 2.10節)。
+
+    これがないと、traced_call()の呼び出しがそれぞれ独立したtraceになってしまい、
+    1クエリ内のManagerループ・各エージェント呼び出しがLangfuse上でバラバラに表示される。
+
+    重要: この関数と、内側で呼ぶgraph.invoke()は同一の同期関数の中で呼ぶこと。
+    Langfuseのコンテキスト伝播はスレッドローカルなcontextvarに依存するため、
+    async/awaitの境界(例: cl.make_async())を挟んでtrace開始とinvoke()を分離すると
+    正しくネストされない。
+    """
+    client = get_client()
+    with (
+        client.start_as_current_observation(name="query", as_type="span"),
+        propagate_attributes(session_id=session_id, trace_name="query"),
+    ):
+        yield
 
 
 class CostGuardStatus(BaseModel):

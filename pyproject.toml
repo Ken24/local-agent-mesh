@@ -15,6 +15,9 @@ dependencies = [
     "tenacity>=9.0",
     "langgraph-checkpoint-sqlite>=3.1.1",
     "pyyaml>=6.0.3",
+    "chainlit>=2.11.1",
+    "sqlalchemy>=2.0.52",
+    "asyncpg>=0.31.0",
 ]
 
 [dependency-groups]
@@ -23,9 +26,6 @@ dev = [
     "pytest-asyncio>=0.24",
     "ruff>=0.7",
 ]
-
-[project.scripts]
-local-agent-mesh = "src.main:main"
 
 [build-system]
 requires = ["hatchling"]

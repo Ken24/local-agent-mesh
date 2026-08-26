@@ -6,3 +6,6 @@ __pycache__/
 .ruff_cache/
 data/*.db
 !data/.gitkeep
+.chainlit/
+.files/
+postgres_data/

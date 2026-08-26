@@ -85,10 +85,22 @@ def cost_guard_check_node(state: AgentState, runtime: Runtime[AppContext]) -> di
     return {"cost_guard_blocked": status.hard_blocked}
 
 
+def _append_references(answer: str, citations: list[str]) -> str:
+    """引用をLLMの記述に任せず、コード側で確定的に本文末尾へ付与する
+    (nutritionist.pyのNGキーワードガードレールと同種の、プロンプト任せにしない方式)。
+    順序を保ったまま重複を除去する。"""
+    unique = list(dict.fromkeys(citations))
+    if not unique:
+        return answer
+    references = "\n".join(f"- {c}" for c in unique)
+    return f"{answer}\n\n---\n参考:\n{references}"
+
+
 def finalize_node(state: AgentState, runtime: Runtime[AppContext]) -> dict[str, Any]:
     """QA成功パス・Fallbackパス・Degradedパスの共通出口。
-    agent_outputをfinal_answerとして確定し、conversation_historyへ1ターン分を追記する。"""
-    final_answer = state.agent_output or ""
+    agent_outputをfinal_answerとして確定し、蓄積済みcitationsを参考リンクとして本文末尾に
+    付与した上で、conversation_historyへ1ターン分を追記する。"""
+    final_answer = _append_references(state.agent_output or "", state.citations)
     summary = final_answer
     if len(summary) > _FINAL_ANSWER_SUMMARY_MAX_CHARS:
         summary = summary[:_FINAL_ANSWER_SUMMARY_MAX_CHARS] + "…"

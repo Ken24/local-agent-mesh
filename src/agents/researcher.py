@@ -84,7 +84,7 @@ def researcher_node(state: AgentState, runtime: Runtime[Any]) -> dict[str, Any]:
         messages=_build_synthesis_messages(state, results),
         response_model=ResearchSynthesis,
     )
-    citations = [r.snippet for r in results]
+    citations = [f"{r.title} — {r.link}" for r in results]
 
     return {
         "agent_name": "researcher",

@@ -39,6 +39,29 @@ class Secrets(BaseSettings):
     langfuse_host: AnyHttpUrl
     sqlite_db_path: Path
 
+    # UI(Chainlit)のログイン認証。chainlit_auth_secretはChainlit自身が内部でセッション署名に
+    # 使う値で、このコードから.get_secret_value()を呼ぶことはない。それでもここに宣言するのは、
+    # Secretsがextra="forbid"のため、宣言しないと.env内の正規のキーが「未知の値」として
+    # 起動時エラーになってしまうため(実際に一度この状態で検知した)。
+    chainlit_auth_secret: SecretStr
+    app_username: str
+    app_password: SecretStr
+
+    # ChainlitのスレッドDB(PostgreSQL、docker-compose.ymlで起動)接続情報。
+    postgres_user: str
+    postgres_password: SecretStr
+    postgres_db: str
+    postgres_host: str = "localhost"
+    postgres_port: int = 5432
+
+    @property
+    def chainlit_database_url(self) -> str:
+        return (
+            f"postgresql+asyncpg://{self.postgres_user}:"
+            f"{self.postgres_password.get_secret_value()}@"
+            f"{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
+        )
+
 
 class ClaudeModelsConfig(BaseModel):
     qa_model: str
@@ -130,7 +153,8 @@ def log_active_config(settings: Settings) -> None:
         "active config: lm_studio_model=%s lm_studio_base_url=%s "
         "claude_qa_model=%s claude_fallback_model=%s "
         "cost_guard(period=%s, warn=%.2f, hard=%.2f) cache_ttl_hours=%d "
-        "manager_max_loops=%d sqlite_db_path=%s",
+        "manager_max_loops=%d sqlite_db_path=%s "
+        "app_username=%s postgres(host=%s, port=%d, db=%s)",
         settings.secrets.lm_studio_model,
         settings.secrets.lm_studio_base_url,
         settings.tunable.claude.qa_model,
@@ -141,4 +165,8 @@ def log_active_config(settings: Settings) -> None:
         settings.tunable.cache.ttl_hours,
         settings.tunable.manager.max_loops,
         settings.secrets.sqlite_db_path,
+        settings.secrets.app_username,
+        settings.secrets.postgres_host,
+        settings.secrets.postgres_port,
+        settings.secrets.postgres_db,
     )

@@ -87,7 +87,7 @@ def map_node(state: AgentState, runtime: Runtime[Any]) -> dict[str, Any]:
         messages=_build_synthesis_messages(state, results),
         response_model=MapSynthesis,
     )
-    citations = [r.description for r in results]
+    citations = [f"{r.title} — {r.address}" for r in results]
 
     return {
         "agent_name": "map_agent",
